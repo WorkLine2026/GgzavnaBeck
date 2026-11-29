@@ -1,5 +1,6 @@
 // 📂 backend/controllers/review.controller.js
 
+const mongoose = require('mongoose');
 const { PickupOffer, Review } = require('../models');
 const User = require('../models/User');
 
@@ -152,6 +153,96 @@ exports.getUserRatingStats = async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'რეიტინგის ჩატვირთვა ვერ მოხერხდა'
+    });
+  }
+};
+
+// ============================================
+// 👤 საჯარო პროფილი (ორივე როლისთვის)
+// ============================================
+// GET /api/users/:userId/public-profile   (PUBLIC — auth არ სჭირდება)
+//
+// აბრუნებს მხოლოდ უსაფრთხო ინფორმაციას: სახელს, გვარის პირველ ასოს,
+// რეგისტრაციის თარიღს და როლების მიხედვით რეიტინგს/მიწოდებებს/შეფასებებს.
+// ტელეფონი, ელფოსტა, პირადი ნომერი, მართვის მოწმობა და სახელმწიფო ნომერი
+// არ ბრუნდება.
+
+exports.getPublicProfile = async (req, res) => {
+  try {
+    const { userId } = req.params;
+
+    if (!mongoose.isValidObjectId(userId)) {
+      return res.status(404).json({
+        success: false,
+        message: 'მომხმარებელი ვერ მოიძებნა'
+      });
+    }
+
+    const oid = new mongoose.Types.ObjectId(userId);
+
+    const user = await User.findById(oid)
+      .select('firstName lastName phoneVerified carModel createdAt')
+      .lean();
+
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'მომხმარებელი ვერ მოიძებნა'
+      });
+    }
+
+    // role: 'driver' | 'sender' (Review.targetRole)
+    // offerField: PickupOffer-ში ამ როლის ველი ('driverId' | 'senderId')
+    const buildSide = async (role, offerField) => {
+      const [agg, completed, reviews] = await Promise.all([
+        Review.aggregate([
+          { $match: { targetId: oid, targetRole: role } },
+          { $group: { _id: null, avg: { $avg: '$rating' }, count: { $sum: 1 } } }
+        ]),
+        PickupOffer.countDocuments({ [offerField]: oid, status: 'delivered' }),
+        Review.find({ targetId: oid, targetRole: role })
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .populate('reviewerId', 'firstName')
+          .lean()
+      ]);
+
+      return {
+        ratingAvg: agg[0] ? Math.round(agg[0].avg * 10) / 10 : 0,
+        ratingCount: agg[0] ? agg[0].count : 0,
+        completed,
+        reviews: reviews.map(r => ({
+          rating: r.rating,
+          comment: r.comment || '',
+          authorName: r.reviewerId?.firstName || 'მომხმარებელი',
+          createdAt: r.createdAt
+        }))
+      };
+    };
+
+    const [driver, sender] = await Promise.all([
+      buildSide('driver', 'driverId'),
+      buildSide('sender', 'senderId')
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        _id: user._id,
+        firstName: user.firstName,
+        lastInitial: (user.lastName || '').charAt(0),
+        phoneVerified: !!user.phoneVerified,
+        carModel: user.carModel || undefined,
+        memberSince: user.createdAt,
+        driver,
+        sender
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching public profile:', error);
+    res.status(500).json({
+      success: false,
+      message: 'პროფილის ჩატვირთვა ვერ მოხერხდა'
     });
   }
 };

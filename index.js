@@ -6,6 +6,7 @@ const helmet = require('helmet');
 const mongoose = require('mongoose');
 const http = require('http');
 const { Server } = require('socket.io');
+const rateLimit = require('express-rate-limit');
 
 const { verifyToken } = require('./utils/jwt.utils');
 const connectDB = require('./config/db');
@@ -60,7 +61,12 @@ const allowedOrigins = [
 // ============================================================
 // MIDDLEWARE
 // ============================================================
-
+const publicProfileLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false
+});
 app.use(helmet());
 
 app.use(
@@ -103,6 +109,9 @@ app.use('/api/chat', chatRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/support', supportRoutes);
 app.use('/api/notifications', notificationRoutes);
+
+// ⚠️ ლიმიტერი userRoutes-მდე უნდა იყოს, რომ public-profile-ზე იმუშაოს
+app.use('/api/users/:userId/public-profile', publicProfileLimiter);
 app.use('/api/users', userRoutes); // ⭐ რეიტინგი
 
 // ============================================================
