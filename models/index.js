@@ -222,6 +222,36 @@ const DriverTripSchema = new mongoose.Schema({
 });
 
 // ============================================
+// HANDOVER PHOTO (ქვესქემა) - აღების / ჩაბარების ფოტო
+// ============================================
+// 📸 stage: pickup (აღებისას) | delivery (ჩაბარებისას)
+// 📸 by: ვინ გადაუღო — driver | sender
+// createdAt სერვერზე იწერება, ამიტომ დავის დროს ატვირთვის დრო სანდოა.
+
+const HandoverPhotoSchema = new mongoose.Schema({
+  stage: {
+    type: String,
+    enum: ['pickup', 'delivery'],
+    required: true
+  },
+  by: {
+    type: String,
+    enum: ['driver', 'sender'],
+    required: true
+  },
+  url: {
+    type: String,
+    required: true
+  },
+  createdAt: {
+    type: Date,
+    default: Date.now
+  }
+}, {
+  _id: false
+});
+
+// ============================================
 // PICKUP OFFER MODEL - ნივთის წაღების მოთხოვნა
 // ============================================
 // მძღოლი ითხოვს კონკრეტული parcel-ის წაღებას → სენდერი
@@ -275,6 +305,12 @@ const PickupOfferSchema = new mongoose.Schema({
     default: false
   },
 
+  // 📸 აღების / ჩაბარების ფოტოები (გამგზავნიც და მძღოლიც)
+  handoverPhotos: {
+    type: [HandoverPhotoSchema],
+    default: []
+  },
+
   createdAt: {
     type: Date,
     default: Date.now,
@@ -323,6 +359,14 @@ const TripPickupRequestSchema = new mongoose.Schema({
   message: {
     type: String,
     default: ''
+  },
+
+  // 📦 რომელი ნივთის გაგზავნა სურს გამგზავნს ამ მგზავრობაზე
+  parcelId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Parcel',
+    default: null,
+    index: true
   },
 
   // pending → accepted/rejected

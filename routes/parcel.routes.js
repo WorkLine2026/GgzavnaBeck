@@ -62,6 +62,15 @@ router.put('/pickup-offers/:offerId/respond', authMiddleware, parcelController.r
 router.put('/pickup-offers/:offerId/complete-by-driver', authMiddleware, parcelController.markPickupCompleteByDriver);
 router.put('/pickup-offers/:offerId/complete-by-sender', authMiddleware, parcelController.confirmPickupCompleteBySender);
 router.post('/pickup-offers/:offerId/review', authMiddleware, reviewController.submitOfferReview); // ⭐ რეიტინგი
+
+// 📸 აღების / ჩაბარების ფოტოების ატვირთვა (FormData: stage + photos[])
+router.post(
+  '/pickup-offers/:offerId/photos',
+  authMiddleware,
+  imageUpload.array('photos', 3),
+  parcelController.uploadHandoverPhotos
+);
+
 router.delete('/pickup-offers/:offerId', authMiddleware, parcelController.deletePickupOffer);
 
 router.post('/:parcelId/pickup-offer', authMiddleware, parcelController.requestPickup);

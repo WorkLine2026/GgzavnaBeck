@@ -1,6 +1,13 @@
-const { Parcel, DriverTrip, PickupOffer,TripPickupRequest } = require('../models');
+const { Parcel, DriverTrip, PickupOffer, TripPickupRequest } = require('../models');
 const Notification = require('../models/Notification');
+const User = require('../models/User'); // ✅ NEW — ⚠️ შეამოწმე path, თუ სხვაგვარადაა
 const { uploadManyToCloudinary } = require('../utils/uploadToCloudinary');
+
+// 📸 ერთ ეტაპზე (აღება/ჩაბარება) ერთ მხარეს მაქსიმუმ რამდენი ფოტო შეუძლია
+const MAX_HANDOVER_PHOTOS_PER_STAGE = 3;
+
+// 🚗 მგზავრობის "ღია" სტატუსები — საჯაროდ ჩანს და ახალ ნივთს იღებს
+const OPEN_TRIP_STATUSES = ['pending', 'active', 'in-progress'];
 
 async function notifyUser(req, userId, payload) {
   try {
@@ -9,7 +16,6 @@ async function notifyUser(req, userId, payload) {
     }
 
     let savedDoc = null;
-
 
     if (payload.type && payload.type !== 'message') {
       savedDoc = await Notification.create({
@@ -48,10 +54,78 @@ async function notifyUser(req, userId, payload) {
   }
 }
 
+// ============================================
+// 🏁 მიწოდების საბოლოო დასრულება
+// ============================================
+// იძახება მაშინ, როცა ორივე მხარემ (მძღოლმა და გამგზავნმა) დაადასტურა.
+//
+// 1) Parcel ხდება 'delivered' — ამის შემდეგ ის აღარ ჩანს საჯარო სიაში და
+//    გამგზავნის "ჩემი განცხადებები"-ში, მაგრამ ბაზაში რჩება, რომ
+//    ისტორიაში (წაღებული/გაგზავნილი ნივთები) და შემოსავალში (parcel.value)
+//    მონაცემი არ დაიკარგოს.
+// 2) მძღოლის შესაბამის მგზავრობას (იგივე მძღოლი + იგივე მარშრუტი) აკლდება
+//    ნივთის წონა. თუ ადგილი ამოიწურა — მგზავრობა ხდება 'completed' და
+//    ქრება საჯარო სიიდან და მძღოლის "მგზავრობები" ტაბიდან.
+
+async function finalizeDelivery(offer) {
+  const parcel = await Parcel.findById(offer.parcelId);
+  if (!parcel) return;
+
+  parcel.status = 'delivered';
+  parcel.deliveredAt = new Date();
+  await parcel.save();
+
+  try {
+    // თუ ნივთი კონკრეტულ trip-ზეა მიბმული — ის გამოიყენება, წინააღმდეგ შემთხვევაში ევრისტიკა
+    let trip = null;
+    if (parcel.acceptedTrip) {
+      trip = await DriverTrip.findOne({
+        _id: parcel.acceptedTrip,
+        status: { $in: OPEN_TRIP_STATUSES }
+      });
+    }
+
+    if (!trip) {
+      trip = await DriverTrip.findOne({
+        driverId: offer.driverId,
+        from: parcel.from,
+        to: parcel.to,
+        status: { $in: OPEN_TRIP_STATUSES }
+      }).sort({ departureDate: 1 });
+    }
+
+    if (!trip) return;
+
+    const remaining = (trip.availableSpace || 0) - (parcel.weight || 0);
+
+    // updateOne — schema-ს min:1 ვალიდაცია არ ეშლება, როცა ადგილი 0-ს აღწევს
+    const update = remaining < 1
+      ? {
+          $set: {
+            availableSpace: Math.max(remaining, 0),
+            status: 'completed',
+            completedAt: new Date()
+          }
+        }
+      : { $set: { availableSpace: remaining } };
+
+    await DriverTrip.updateOne({ _id: trip._id }, update);
+
+    console.log(
+      `🏁 Trip ${trip._id}: space ${trip.availableSpace} → ${Math.max(remaining, 0)}` +
+      (remaining < 1 ? ' (completed)' : '')
+    );
+  } catch (e) {
+    // ტრიპის განახლების შეცდომამ მიწოდების დასრულება არ უნდა გააფუჭოს
+    console.error('❌ finalizeDelivery trip update error:', e);
+  }
+}
+
 
 exports.getRecentRequests = async (req, res) => {
   try {
-    const requests = await Parcel.find()
+    // ✅ მხოლოდ ღია (pending) განცხადებები — მიღებული/დასრულებული აღარ ჩანს
+    const requests = await Parcel.find({ status: 'pending' })
       .populate('senderId', 'firstName lastName email')
       .select('_id from to weight value status createdAt senderId images')
       .sort({ createdAt: -1 })
@@ -81,7 +155,8 @@ exports.getRecentRequests = async (req, res) => {
 
 exports.getRecentTrips = async (req, res) => {
   try {
-    const trips = await DriverTrip.find()
+    // ✅ მხოლოდ ღია მგზავრობები — დასრულებული/გაუქმებული აღარ ჩანს
+    const trips = await DriverTrip.find({ status: { $in: OPEN_TRIP_STATUSES } })
       .populate('driverId', 'firstName lastName email')
       .populate('acceptedShippings')
       .select('_id driverId from to departureDate availableSpace pricePerKg status acceptedShippings createdAt images')
@@ -203,7 +278,9 @@ exports.getUserRequests = async (req, res) => {
       });
     }
 
-    const requests = await Parcel.find({ senderId: userId })
+    // ✅ დასრულებული (delivered) განცხადებები აქედან ქრება და
+    // "გაგზავნილი ნივთების" ისტორიაში (my-sent-completed) გადადის
+    const requests = await Parcel.find({ senderId: userId, status: { $ne: 'delivered' } })
       .select('_id from to weight value status createdAt images')
       .sort({ createdAt: -1 })
       .lean();
@@ -391,6 +468,15 @@ exports.deleteParcelRequest = async (req, res) => {
       });
     }
 
+    // ✅ მიღებული/გზაში მყოფი/დასრულებული განცხადების წაშლა არ შეიძლება —
+    // სხვაგვარად მძღოლის ისტორია და შემოსავალი დაიკარგებოდა
+    if (['accepted', 'in-transit', 'delivered'].includes(parcel.status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'ამ განცხადების წაშლა ახლა შეუძლებელია — ის უკვე მიღებულია ან დასრულებულია'
+      });
+    }
+
     // თუ განცხადება უკვე მძღოლის ტრიპზეა მიბმული — გავასუფთაოთ იქიდანაც
     if (parcel.acceptedTrip) {
       const trip = await DriverTrip.findById(parcel.acceptedTrip);
@@ -528,7 +614,8 @@ exports.getDriverTrips = async (req, res) => {
       });
     }
 
-    const trips = await DriverTrip.find({ driverId })
+    // ✅ დასრულებული (completed) მგზავრობები "მგზავრობები" ტაბიდან ქრება
+    const trips = await DriverTrip.find({ driverId, status: { $ne: 'completed' } })
       .populate('acceptedShippings')
       .sort({ createdAt: -1 })
       .lean();
@@ -1529,6 +1616,7 @@ exports.respondToOffer = async (req, res) => {
 // PICKUP OFFER - მძღოლი აღნიშნავს დასრულებას
 // ============================================
 // ✅ NEW: PUT /api/parcels/pickup-offers/:offerId/complete-by-driver
+// 📸 ჩაბარების ფოტოს გარეშე დასრულება აკრძალულია
 
 exports.markPickupCompleteByDriver = async (req, res) => {
   try {
@@ -1556,21 +1644,32 @@ exports.markPickupCompleteByDriver = async (req, res) => {
       });
     }
 
+    // 📸 მძღოლმა ჩაბარების ფოტო ჯერ უნდა ატვირთოს
+    const driverHasDeliveryPhoto = (offer.handoverPhotos || []).some(
+      p => p.stage === 'delivery' && p.by === 'driver'
+    );
+    if (!driverHasDeliveryPhoto) {
+      return res.status(400).json({
+        success: false,
+        message: 'ჯერ ატვირთე ჩაბარების ფოტო'
+      });
+    }
+
     offer.driverConfirmedComplete = true;
 
+    let fullyDelivered = false;
     if (offer.senderConfirmedComplete) {
       offer.status = 'delivered';
       offer.completedAt = new Date();
-
-      const parcel = await Parcel.findById(offer.parcelId);
-      if (parcel) {
-        parcel.status = 'delivered';
-        parcel.deliveredAt = new Date();
-        await parcel.save();
-      }
+      fullyDelivered = true;
     }
 
     await offer.save();
+
+    // 🏁 განცხადება/მგზავრობა აქტიურიდან ისტორიაში გადადის
+    if (fullyDelivered) {
+      await finalizeDelivery(offer);
+    }
 
     notifyUser(req, offer.senderId, {
       type: 'pickup_offer_driver_completed',
@@ -1604,6 +1703,7 @@ exports.markPickupCompleteByDriver = async (req, res) => {
 // PICKUP OFFER - სენდერის საბოლოო დადასტურება
 // ============================================
 // ✅ NEW: PUT /api/parcels/pickup-offers/:offerId/complete-by-sender
+// 📸 ჩაბარების ფოტოს გარეშე დადასტურება აკრძალულია
 
 exports.confirmPickupCompleteBySender = async (req, res) => {
   try {
@@ -1638,17 +1738,24 @@ exports.confirmPickupCompleteBySender = async (req, res) => {
       });
     }
 
+    // 📸 გამგზავნმა ჩაბარების ფოტო ჯერ უნდა ატვირთოს
+    const senderHasDeliveryPhoto = (offer.handoverPhotos || []).some(
+      p => p.stage === 'delivery' && p.by === 'sender'
+    );
+    if (!senderHasDeliveryPhoto) {
+      return res.status(400).json({
+        success: false,
+        message: 'ჯერ ატვირთე ჩაბარების ფოტო'
+      });
+    }
+
     offer.senderConfirmedComplete = true;
     offer.status = 'delivered';
     offer.completedAt = new Date();
     await offer.save();
 
-    const parcel = await Parcel.findById(offer.parcelId);
-    if (parcel) {
-      parcel.status = 'delivered';
-      parcel.deliveredAt = new Date();
-      await parcel.save();
-    }
+    // 🏁 განცხადება/მგზავრობა აქტიურიდან ისტორიაში გადადის
+    await finalizeDelivery(offer);
 
     notifyUser(req, offer.driverId, {
       type: 'pickup_offer_sender_confirmed',
@@ -1674,6 +1781,123 @@ exports.confirmPickupCompleteBySender = async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'დადასტურება ვერ მოხერხდა'
+    });
+  }
+};
+
+// ============================================
+// PICKUP OFFER - აღების / ჩაბარების ფოტოების ატვირთვა
+// ============================================
+// 📸 NEW: POST /api/parcels/pickup-offers/:offerId/photos
+// FormData: stage ('pickup' | 'delivery') + photos[] (მაქს. 3)
+// "ვინ" (driver/sender) სერვერზე განისაზღვრება token-იდან, კლიენტს არ ვენდობით.
+
+exports.uploadHandoverPhotos = async (req, res) => {
+  try {
+    const { offerId } = req.params;
+    const { stage } = req.body || {};
+    const files = req.files || [];
+
+    if (!['pickup', 'delivery'].includes(stage)) {
+      return res.status(400).json({
+        success: false,
+        message: 'არასწორი ეტაპი'
+      });
+    }
+
+    if (!files.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'ფოტო არ არის ატვირთული'
+      });
+    }
+
+    const offer = await PickupOffer.findById(offerId);
+    if (!offer) {
+      return res.status(404).json({
+        success: false,
+        message: 'შეთავაზება ვერ მოიძებნა'
+      });
+    }
+
+    const userId = String(req.userId);
+    let by = null;
+
+    if (offer.driverId.toString() === userId) {
+      by = 'driver';
+    } else if (offer.senderId.toString() === userId) {
+      by = 'sender';
+    }
+
+    if (!by) {
+      return res.status(403).json({
+        success: false,
+        message: 'თქვენ არ გაქვთ ამ შეთავაზებაზე ფოტოს დამატების უფლება'
+      });
+    }
+
+    if (!['accepted', 'in-transit'].includes(offer.status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'ფოტოს დამატება ახლა შეუძლებელია'
+      });
+    }
+
+    // ✅ ლიმიტი: ერთ ეტაპზე ერთ მხარეს მაქსიმუმ 3 ფოტო
+    const existingCount = (offer.handoverPhotos || []).filter(
+      p => p.stage === stage && p.by === by
+    ).length;
+
+    if (existingCount + files.length > MAX_HANDOVER_PHOTOS_PER_STAGE) {
+      return res.status(400).json({
+        success: false,
+        message: `თითო ეტაპზე მაქსიმუმ ${MAX_HANDOVER_PHOTOS_PER_STAGE} ფოტოა დაშვებული`
+      });
+    }
+
+    let urls = [];
+    try {
+      urls = await uploadManyToCloudinary(files, 'ggzavna/handover');
+    } catch (uploadError) {
+      console.error('❌ Cloudinary upload error (handover):', uploadError);
+      return res.status(500).json({
+        success: false,
+        message: 'ფოტოს ატვირთვა ვერ მოხერხდა'
+      });
+    }
+
+    const newPhotos = urls.map(url => ({
+      stage,
+      by,
+      url,
+      createdAt: new Date()
+    }));
+
+    // ატომური $push — ორმა ერთდროულმა ატვირთვამ ერთმანეთი არ გადაფაროს
+    const updated = await PickupOffer.findByIdAndUpdate(
+      offerId,
+      { $push: { handoverPhotos: { $each: newPhotos } } },
+      { new: true }
+    )
+      .select('handoverPhotos')
+      .lean();
+
+    res.status(201).json({
+      success: true,
+      photos: updated?.handoverPhotos || [],
+      message: 'ფოტო წარმატებით აიტვირთა'
+    });
+  } catch (error) {
+    console.error('Error uploading handover photos:', error);
+    if (error.name === 'CastError') {
+      return res.status(404).json({
+        success: false,
+        message: 'შეთავაზება ვერ მოიძებნა'
+      });
+    }
+    res.status(500).json({
+      success: false,
+      message: 'ფოტოს ატვირთვა ვერ მოხერხდა'
     });
   }
 };
@@ -1766,12 +1990,18 @@ exports.getMyPickedUpCompleted = async (req, res) => {
 // ============================================
 // TRIP PICKUP REQUEST - გამგზავნი ითხოვს კონკრეტულ ტრიპზე ჩატვირთვას
 // ============================================
-// ✅ NEW: POST /api/parcels/driver/:tripId/pickup-request
+// ✅ POST /api/parcels/driver/:tripId/pickup-request
+// 📦 წინასწარი განცხადება აღარ არის სავალდებულო:
+// 1) თუ გადმოეცა parcelId — ვიყენებთ მას
+// 2) თუ არა — ვეძებთ ამავე მარშრუტის უახლეს ღია განცხადებას
+// 3) თუ ვერც ის ვიპოვეთ — ავტომატურად ვქმნით მარტივ განცხადებას,
+//    რომ პროცესი (მძღოლის პასუხი → PickupOffer → ფოტოები → დადასტურება)
+//    ჩვეულებრივად გაგრძელდეს
 
 exports.sendTripPickupRequest = async (req, res) => {
   try {
     const { tripId } = req.params;
-    const { message } = req.body || {};
+    const { message, parcelId } = req.body || {};
     const senderId = req.userId;
 
     const trip = await DriverTrip.findById(tripId);
@@ -1782,7 +2012,7 @@ exports.sendTripPickupRequest = async (req, res) => {
       });
     }
 
-    if (trip.driverId.toString() === senderId) {
+    if (trip.driverId.toString() === String(senderId)) {
       return res.status(400).json({
         success: false,
         message: 'საკუთარ მგზავრობაზე მოთხოვნას ვერ გააგზავნით'
@@ -1796,12 +2026,105 @@ exports.sendTripPickupRequest = async (req, res) => {
       });
     }
 
+    // 📦 გამგზავნის ნივთი:
+    // 1) ჯერ პირდაპირ გადმოცემული parcelId-ით
+    // 2) თუ ვერ იპოვა — ამავე მარშრუტის უახლესი ღია განცხადებით
+    // 3) თუ ვერც ის — ავტომატურად ვქმნით
+    let parcel = null;
+
+    if (parcelId) {
+      try {
+        parcel = await Parcel.findOne({ _id: parcelId, senderId });
+      } catch (castErr) {
+        parcel = null;
+      }
+    }
+
+    if (!parcel) {
+      const norm = (v) => String(v || '').trim();
+
+      const pendingParcels = await Parcel.find({
+        senderId,
+        status: 'pending'
+      }).sort({ createdAt: -1 });
+
+      parcel =
+        pendingParcels.find(
+          (p) => norm(p.from) === norm(trip.from) && norm(p.to) === norm(trip.to)
+        ) || null;
+    }
+
+    // 🆕 განცხადება არ აქვს → ავტომატურად ვქმნით მარტივ განცხადებას
+    if (!parcel) {
+      const sender = await User.findById(senderId)
+        .select('firstName lastName phone email')
+        .lean();
+
+      const senderPhone = sender?.phone || trip.senderPhone || '';
+      if (!senderPhone) {
+        return res.status(400).json({
+          success: false,
+          code: 'NO_SENDER_PHONE',
+          message: 'პროფილში ტელეფონის ნომერი არ არის მითითებული'
+        });
+      }
+
+      try {
+        parcel = await Parcel.create({
+          senderId,
+          senderName: sender
+            ? `${sender.firstName || ''} ${sender.lastName || ''}`.trim() || undefined
+            : undefined,
+          senderPhone,
+          senderEmail: sender?.email || '',
+          recipientPhone: senderPhone, // დეტალებს მძღოლთან ჩატში დააზუსტებენ
+          from: trip.from,
+          to: trip.to,
+          shipDate: trip.departureDate,
+          description: 'ნივთი (დეტალები შეთანხმდება მძღოლთან)',
+          weight: 1,
+          value: 1,
+          notes: message || '',
+          images: [],
+          status: 'pending',
+          createdAt: new Date()
+        });
+
+        console.log(
+          `🆕 sendTripPickupRequest: ავტომატური განცხადება შეიქმნა ${parcel._id} (sender=${senderId}, ${trip.from} → ${trip.to})`
+        );
+      } catch (createErr) {
+        console.error('❌ ავტომატური განცხადების შექმნის შეცდომა:', createErr);
+        return res.status(500).json({
+          success: false,
+          message: 'მოთხოვნის გაგზავნა ვერ მოხერხდა'
+        });
+      }
+    }
+
+    if (parcel.status !== 'pending') {
+      return res.status(400).json({
+        success: false,
+        code: 'PARCEL_NOT_AVAILABLE',
+        message: 'ეს განცხადება უკვე დაკავებულია'
+      });
+    }
+
+    if ((parcel.weight || 0) > (trip.availableSpace || 0)) {
+      return res.status(400).json({
+        success: false,
+        code: 'PARCEL_TOO_HEAVY',
+        message: 'ნივთის წონა მგზავრობის თავისუფალ ადგილს აჭარბებს'
+      });
+    }
+
     let request;
     try {
       request = await TripPickupRequest.create({
         tripId: trip._id,
         driverId: trip.driverId,
         senderId,
+        parcelId: parcel._id,
         message: message || '',
         status: 'pending'
       });
@@ -1809,6 +2132,7 @@ exports.sendTripPickupRequest = async (req, res) => {
       if (err.code === 11000) {
         return res.status(409).json({
           success: false,
+          code: 'REQUEST_ALREADY_SENT',
           message: 'თქვენ უკვე გამოგზავნილი გაქვთ მოთხოვნა ამ მგზავრობაზე'
         });
       }
@@ -1843,13 +2167,14 @@ exports.sendTripPickupRequest = async (req, res) => {
   }
 };
 
+
 // ============================================
 // TRIP PICKUP REQUEST - მძღოლის შემოსული მოთხოვნები
 // ============================================
 // ✅ NEW: GET /api/parcels/driver/pickup-requests/incoming
 
 exports.getIncomingTripRequests = async (req, res) => {
-   try {
+  try {
     const requests = await TripPickupRequest.find({ driverId: req.userId })
       .populate('senderId', 'firstName lastName phone')
       .populate('tripId')
@@ -1872,7 +2197,9 @@ exports.getIncomingTripRequests = async (req, res) => {
 // ============================================
 // TRIP PICKUP REQUEST - მძღოლის პასუხი (დათანხმება/უარყოფა)
 // ============================================
-// ✅ NEW: PUT /api/parcels/driver/pickup-requests/:requestId/respond
+// ✅ PUT /api/parcels/driver/pickup-requests/:requestId/respond
+// 🚚 დათანხმებისას იქმნება PickupOffer (in-transit), რომელიც "აქტიური" ტაბში
+// ორივე მხარესთან ჩანს და რომელზეც მუშაობს ფოტოები → დადასტურება → ისტორია/შემოსავალი.
 
 exports.respondToTripPickupRequest = async (req, res) => {
   try {
@@ -1901,6 +2228,58 @@ exports.respondToTripPickupRequest = async (req, res) => {
       });
     }
 
+    let offer = null;
+
+    if (accept) {
+      // ✅ დათანხმებამდე ვამოწმებთ, რომ ნივთი მიბმულია და ჯერ კიდევ თავისუფალია
+      if (!request.parcelId) {
+        return res.status(400).json({
+          success: false,
+          message: 'ამ მოთხოვნას ნივთი არ აქვს მიბმული — გამგზავნმა თავიდან გამოგზავნოს მოთხოვნა'
+        });
+      }
+
+      const parcel = await Parcel.findById(request.parcelId);
+      if (!parcel) {
+        return res.status(404).json({
+          success: false,
+          message: 'განცხადება ვერ მოიძებნა'
+        });
+      }
+
+      if (parcel.status !== 'pending') {
+        return res.status(400).json({
+          success: false,
+          message: 'ეს ნივთი უკვე დაკავებულია'
+        });
+      }
+
+      // 🚚 ვქმნით მიწოდებას — სწორედ ეს აჩენს მას "აქტიური" ტაბში ორივე მხარესთან
+      offer = await PickupOffer.create({
+        parcelId: parcel._id,
+        driverId: request.driverId,
+        senderId: request.senderId,
+        status: 'in-transit',
+        respondedAt: new Date()
+      });
+
+      parcel.status = 'accepted';
+      parcel.acceptedBy = request.driverId;
+      parcel.acceptedTrip = request.tripId;
+      parcel.acceptedAt = new Date();
+      await parcel.save();
+
+      // დანარჩენი მოლოდინში მყოფი მოთხოვნები ამავე ნივთზე უარყოფილია
+      await PickupOffer.updateMany(
+        { parcelId: parcel._id, _id: { $ne: offer._id }, status: 'pending' },
+        { $set: { status: 'rejected', respondedAt: new Date() } }
+      );
+      await TripPickupRequest.updateMany(
+        { parcelId: parcel._id, _id: { $ne: request._id }, status: 'pending' },
+        { $set: { status: 'rejected', respondedAt: new Date() } }
+      );
+    }
+
     request.status = accept ? 'accepted' : 'rejected';
     request.respondedAt = new Date();
     await request.save();
@@ -1913,7 +2292,9 @@ exports.respondToTripPickupRequest = async (req, res) => {
         ? 'მძღოლმა დაათანხმა თქვენი მოთხოვნა'
         : 'მძღოლმა უარყო თქვენი მოთხოვნა',
       tripId: request.tripId,
-      requestId: request._id
+      requestId: request._id,
+      offerId: offer ? offer._id : undefined,
+      parcelId: request.parcelId || undefined
     });
 
     res.json({
@@ -1956,7 +2337,8 @@ exports.getMyOutgoingTripRequests = async (req, res) => {
     });
   }
 };
-   exports.deleteTripPickupRequest = async (req, res) => {
+
+exports.deleteTripPickupRequest = async (req, res) => {
   try {
     const { requestId } = req.params;
 
@@ -2005,6 +2387,7 @@ exports.getMyOutgoingTripRequests = async (req, res) => {
     });
   }
 };
+
 exports.getMyOutgoingPickupOffers = async (req, res) => {
   try {
     const offers = await PickupOffer.find({ driverId: req.userId })
@@ -2025,7 +2408,7 @@ exports.getMyOutgoingPickupOffers = async (req, res) => {
     });
   }
 };
- 
+
 exports.deletePickupOffer = async (req, res) => {
   try {
     const { offerId } = req.params;
