@@ -15,7 +15,17 @@ const userSchema = new mongoose.Schema({
   firstName: { type: String, required: true },
   lastName: { type: String, required: true },
   personalNumber: { type: String, required: true, unique: true, index: true },
-  email: { type: String, required: true, unique: true, index: true },
+
+  // ✅ lowercase + trim: ელფოსტა ყოველთვის პატარა ასოებით და ჰარების გარეშე ინახება
+  email: {
+    type: String,
+    required: true,
+    unique: true,
+    index: true,
+    lowercase: true,
+    trim: true
+  },
+
   phone: { type: String, required: true, unique: true, index: true },
   password: { type: String, required: true },
 
@@ -43,10 +53,9 @@ const userSchema = new mongoose.Schema({
   carPlate: { type: String, unique: true, sparse: true },
   driverLicenseNumber: { type: String },
   driverLicensePhotoUrl: { type: String }
-
 }, { timestamps: true });
 
-userSchema.methods.comparePassword = async function(password) {
+userSchema.methods.comparePassword = async function (password) {
   return await bcrypt.compare(password, this.password);
 };
 
