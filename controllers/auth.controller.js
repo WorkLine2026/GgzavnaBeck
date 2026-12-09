@@ -24,6 +24,14 @@ const normalizeEmail = (email) => {
   return String(email).trim().toLowerCase();
 };
 
+// ✅ დიდი/პატარა ასოების გაუთვალისწინებელი ძებნა (ძველი ჩანაწერებისთვისაც მუშაობს)
+const EMAIL_COLLATION = { locale: 'en', strength: 2 };
+
+// ✅ OTP კოდი პასუხში მხოლოდ დებაგისთვის: Render-ზე დაამატე EXPOSE_OTP=true.
+// ნაგულისხმევად გამორთულია, რომ SMS-ის გარეშე ვერავინ დაადასტუროს ნომერი.
+const otpInResponse = (otpCode) =>
+  process.env.EXPOSE_OTP === 'true' ? { code: otpCode } : {};
+
 /**
  * ✅ buffer-ის Cloudinary-ზე ატვირთვა stream-ით (memoryStorage-თან ერთად სამუშაოდ)
  */
@@ -79,7 +87,8 @@ exports.login = async (req, res) => {
     }
 
     // ✅ ელფოსტა ნორმალიზებულია (trim + lowercase)
-    const user = await User.findOne({ email: normalizeEmail(email) });
+    const normalizedEmail = normalizeEmail(email);
+    const user = await User.findOne({ email: normalizedEmail }).collation(EMAIL_COLLATION);
 
     if (!user) {
       return res.status(401).json({
@@ -97,13 +106,23 @@ exports.login = async (req, res) => {
       });
     }
 
+    // ✅ ძველი ჩანაწერის თვითგასწორება: დიდი ასოებით შენახული ელფოსტა პატარაზე გადადის
+    if (user.email !== normalizedEmail) {
+      try {
+        await User.updateOne({ _id: user._id }, { $set: { email: normalizedEmail } });
+        user.email = normalizedEmail;
+      } catch (healErr) {
+        console.error('EMAIL NORMALIZE ERROR:', healErr.message);
+      }
+    }
+
     const token = jwt.sign(
       {
         userId: user._id,
         email: user.email,
         role: user.role
       },
-      process.env.JWT_SECRET || 'your-secret-key-change-in-production',
+      process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
 
@@ -172,7 +191,7 @@ exports.register = async (req, res) => {
         { email },
         { personalNumber }
       ]
-    });
+    }).collation(EMAIL_COLLATION);
 
     // ✅ თუ user უკვე არსებობს, მაგრამ ტელეფონი ჯერ არ დაუდასტურებია —
     // არ ვბლოკავთ 400-ით, არამედ ვუგზავნით ახალ ვერიფიკაციის კოდს
@@ -241,7 +260,7 @@ exports.register = async (req, res) => {
         success: true,
         message: 'ვერიფიკაციის კოდი ხელახლა გაიგზავნა ნომერზე.',
         userId: existingUser._id,
-        code: otpCode
+        ...otpInResponse(otpCode)
       });
     }
 
@@ -327,7 +346,7 @@ exports.register = async (req, res) => {
       success: true,
       message: 'მომხმარებელი დარეგისტრირდა. ვერიფიკაციის კოდი გაიგზავნა ნომერზე.',
       userId: newUser._id,
-      code: otpCode
+      ...otpInResponse(otpCode)
     });
   } catch (error) {
     console.error('REGISTER ERROR:', error);
@@ -395,7 +414,7 @@ exports.verifyPhone = async (req, res) => {
         email: user.email,
         role: user.role
       },
-      process.env.JWT_SECRET || 'your-secret-key-change-in-production',
+      process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
 
@@ -439,7 +458,6 @@ exports.sendForgotPasswordCode = async (req, res) => {
     const reference = `fp-${Date.now()}`;
     const smsText = `თქვენი პაროლის აღდგენის კოდია: ${otpCode}`;
 
-    console.log('Generated OTP for password recovery:', otpCode);
     console.log('Shortened Reference for SMSOffice:', reference);
 
     const smsResponse = await sendSMS({
@@ -464,7 +482,7 @@ exports.sendForgotPasswordCode = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: 'დადასტურების კოდი გაიგზავნა ნომერზე',
-      code: otpCode
+      ...otpInResponse(otpCode)
     });
   } catch (error) {
     console.error('SEND FORGOT PASSWORD CODE ERROR:', error);
@@ -619,7 +637,7 @@ exports.updateProfile = async (req, res) => {
         const existingEmail = await User.findOne({
           email: normalizedEmail,
           _id: { $ne: user._id }
-        });
+        }).collation(EMAIL_COLLATION);
 
         if (existingEmail) {
           return res.status(400).json({
