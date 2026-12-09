@@ -5,12 +5,23 @@ const jwt = require('jsonwebtoken');
 const cloudinary = require('../config/cloudinary');
 const { Parcel, DriverTrip, PickupOffer } = require('../models');
 const { archiveUser } = require('../services/userArchive.service');
+
 /**
  * დამხმარე ფუნქცია: ნომრიდან 995 პრეფიქსის მოცილება
  */
 const getCleanPhone = (phone) => {
   if (!phone) return '';
-  return phone.toString().startsWith('995') ? phone.toString().replace(/^995/, '') : phone.toString();
+  return phone.toString().startsWith('995')
+    ? phone.toString().replace(/^995/, '')
+    : phone.toString();
+};
+
+/**
+ * ✅ ელფოსტის ნორმალიზაცია: ზედმეტი ჰარების მოცილება + პატარა ასოები
+ */
+const normalizeEmail = (email) => {
+  if (!email) return '';
+  return String(email).trim().toLowerCase();
 };
 
 /**
@@ -43,7 +54,6 @@ const generateAndSendOtp = async (formattedPhone) => {
     reference
   });
 
-
   return {
     otpCode,
     expiresAt,
@@ -68,7 +78,8 @@ exports.login = async (req, res) => {
       });
     }
 
-    const user = await User.findOne({ email: email.toLowerCase() });
+    // ✅ ელფოსტა ნორმალიზებულია (trim + lowercase)
+    const user = await User.findOne({ email: normalizeEmail(email) });
 
     if (!user) {
       return res.status(401).json({
@@ -112,7 +123,6 @@ exports.login = async (req, res) => {
         phoneVerified: user.phoneVerified
       }
     });
-
   } catch (error) {
     console.error('LOGIN ERROR:', error);
     return res.status(500).json({
@@ -129,7 +139,6 @@ exports.register = async (req, res) => {
       firstName,
       lastName,
       personalNumber,
-      email,
       phone,
       password,
       role,
@@ -137,6 +146,9 @@ exports.register = async (req, res) => {
       carPlate,
       driverLicenseNumber
     } = req.body;
+
+    // ✅ ელფოსტა ნორმალიზებულად ინახება
+    const email = normalizeEmail(req.body.email);
 
     console.log('--- REGISTER REQUEST ---');
     console.log('Body:', { firstName, lastName, personalNumber, email, phone, role, carModel, carPlate, driverLicenseNumber });
@@ -162,10 +174,9 @@ exports.register = async (req, res) => {
       ]
     });
 
-    // ✅✅ ძირითადი გამოსწორება: თუ user უკვე არსებობს, მაგრამ ტელეფონი
-    // ჯერ არ დაუდასტურებია — აღარ ვბლოკავთ 400-ით, არამედ ვუგზავნით
-    // ახალ ვერიფიკაციის კოდს იმავე ანგარიშზე და ვუშვებთ წინ.
-    // (ამის გარეშე resend/ხელახალი მცდელობა ყოველთვის 400-ით ჩავარდებოდა.)
+    // ✅ თუ user უკვე არსებობს, მაგრამ ტელეფონი ჯერ არ დაუდასტურებია —
+    // არ ვბლოკავთ 400-ით, არამედ ვუგზავნით ახალ ვერიფიკაციის კოდს
+    // იმავე ანგარიშზე და ვუშვებთ წინ.
     if (existingUser) {
       if (existingUser.phoneVerified) {
         return res.status(400).json({
@@ -196,6 +207,12 @@ exports.register = async (req, res) => {
       // ✅ სურვილისამებრ განვაახლოთ ველებიც, თუ user-მა შესწორებული მონაცემებით სცადა თავიდან
       if (firstName) existingUser.firstName = firstName;
       if (lastName) existingUser.lastName = lastName;
+
+      // ✅ ახალი: პაროლიც ახლდება (წინათ ძველი პაროლი რჩებოდა და შესვლა ვერ ხერხდებოდა)
+      if (password) {
+        existingUser.password = await bcrypt.hash(password, 10);
+      }
+
       if (role === 'driver') {
         if (carModel) existingUser.carModel = carModel;
         if (carPlate) existingUser.carPlate = carPlate;
@@ -228,8 +245,8 @@ exports.register = async (req, res) => {
       });
     }
 
-    // ✅ driver-ის შემთხვევაში carPlate-ის უნიკალურობის წინასწარი შემოწმებაც,
-    // რომ მომხმარებელს გასაგები შეცდომა დაუბრუნდეს ჯერ კიდევ SMS-ის გაგზავნამდე
+    // ✅ driver-ის შემთხვევაში carPlate-ის უნიკალურობის წინასწარი შემოწმება,
+    // რომ მომხმარებელს გასაგები შეცდომა დაუბრუნდეს SMS-ის გაგზავნამდე
     if (role === 'driver' && carPlate) {
       const existingPlate = await User.findOne({ carPlate });
       if (existingPlate) {
@@ -240,7 +257,7 @@ exports.register = async (req, res) => {
       }
     }
 
-    // ✅ ჯერ ვცადოთ Cloudinary ატვირთვა (თუ driver-ია) — SMS-ის გაგზავნამდე,
+    // ✅ ჯერ Cloudinary ატვირთვა (თუ driver-ია) — SMS-ის გაგზავნამდე,
     // რომ ატვირთვის შეცდომისას ფუჭად არ დაიხარჯოს SMS
     let licensePhotoUrl = null;
 
@@ -294,8 +311,8 @@ exports.register = async (req, res) => {
       }
     };
 
-    // ✅ მძღოლის ველები დოკუმენტს ემატება მხოლოდ მაშინ, როცა role === 'driver'.
-    // sender-ისთვის ეს ველები საერთოდ არ ჩნდება obj-ში (რჩება undefined),
+    // ✅ მძღოლის ველები ემატება მხოლოდ role === 'driver'-ის დროს.
+    // sender-ისთვის ეს ველები არ ჩნდება obj-ში (რჩება undefined),
     // რაც sparse ინდექსს საშუალებას აძლევს სწორად იმუშაოს carPlate-ზე.
     if (role === 'driver') {
       newUserData.carModel = carModel;
@@ -315,7 +332,7 @@ exports.register = async (req, res) => {
   } catch (error) {
     console.error('REGISTER ERROR:', error);
 
-    // ✅ დუბლიკატის შეცდომაზე ცალკე გასაგები მესიჯი (მაგ. carPlate/email/phone/personalNumber)
+    // ✅ დუბლიკატის შეცდომაზე ცალკე გასაგები მესიჯი (carPlate/email/phone/personalNumber)
     if (error.code === 11000) {
       const field = Object.keys(error.keyPattern || {})[0] || 'მონაცემი';
       return res.status(400).json({
@@ -371,7 +388,7 @@ exports.verifyPhone = async (req, res) => {
     user.smsVerification = undefined;
     await user.save();
 
-    // ✅ JWT Token შექმნა — რომ მომხმარებელი პირდაპირ ავტორიზებული დარჩეს ვერიფიკაციის შემდეგ
+    // ✅ JWT Token — მომხმარებელი პირდაპირ ავტორიზებული დარჩეს ვერიფიკაციის შემდეგ
     const token = jwt.sign(
       {
         userId: user._id,
@@ -595,20 +612,24 @@ exports.updateProfile = async (req, res) => {
       });
     }
 
-    if (email && email.toLowerCase() !== user.email) {
-      const existingEmail = await User.findOne({
-        email: email.toLowerCase(),
-        _id: { $ne: user._id }
-      });
+    if (email) {
+      const normalizedEmail = normalizeEmail(email);
 
-      if (existingEmail) {
-        return res.status(400).json({
-          success: false,
-          message: 'ეს ელფოსტა უკვე გამოყენებულია'
+      if (normalizedEmail !== user.email) {
+        const existingEmail = await User.findOne({
+          email: normalizedEmail,
+          _id: { $ne: user._id }
         });
-      }
 
-      user.email = email.toLowerCase();
+        if (existingEmail) {
+          return res.status(400).json({
+            success: false,
+            message: 'ეს ელფოსტა უკვე გამოყენებულია'
+          });
+        }
+
+        user.email = normalizedEmail;
+      }
     }
 
     if (firstName) user.firstName = firstName;
@@ -701,14 +722,14 @@ exports.deleteAccount = async (req, res) => {
     const ownParcelIds = ownParcels.map(p => p._id);
 
     // 2️⃣ სხვისი parcel-ები, რომლებიც ამ მომხმარებელს (როგორც driver-ს)
-    //    აქვს მიღებული — არ იშლება, უბრუნდება pending-ს
+    // აქვს მიღებული — არ იშლება, უბრუნდება pending-ს
     await Parcel.updateMany(
       { acceptedBy: userId, senderId: { $ne: userId } },
       { $set: { status: 'pending', acceptedBy: null, acceptedTrip: null, acceptedAt: null } }
     );
 
     // 3️⃣ სხვისი DriverTrip-ების acceptedShippings-იდან ამ მომხმარებლის
-    //    parcel-ების refs-ის გასუფთავება (სანამ თვითონ parcel-ები წაიშლება)
+    // parcel-ების refs-ის გასუფთავება (სანამ თვითონ parcel-ები წაიშლება)
     if (ownParcelIds.length > 0) {
       await DriverTrip.updateMany(
         { acceptedShippings: { $in: ownParcelIds } },
