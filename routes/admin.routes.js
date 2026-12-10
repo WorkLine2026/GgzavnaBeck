@@ -20,9 +20,10 @@ router.get('/stats', adminController.getDashboardStats);
 // ================== USERS ==================
 router.get('/users', adminController.getAllUsers);
 router.get('/users/:userId', adminController.getUserById);
-router.get('/users/:userId/extras', extra.getUserExtras); // ✅ NEW
+router.get('/users/:userId/extras', extra.getUserExtras);
 router.put('/users/:userId/role', adminController.updateUserRole);
 router.put('/users/:userId/ban', adminController.setUserBanStatus);
+router.put('/users/:userId/verify-phone', adminController.setPhoneVerified); // ✅ NEW
 router.delete('/users/:userId', adminController.deleteUser);
 
 // ================== PARCEL REQUESTS ==================
@@ -44,7 +45,7 @@ router.delete('/offers/:offerId', adminController.forceDeleteOffer);
 router.get('/trip-requests', adminController.getAllTripRequestsAdmin);
 router.delete('/trip-requests/:requestId', adminController.forceDeleteTripRequest);
 
-// ================== REVIEWS / NOTIFICATIONS / CHAT ✅ NEW ==================
+// ================== REVIEWS / NOTIFICATIONS / CHAT ==================
 router.get('/reviews', extra.getAllReviewsAdmin);
 router.delete('/reviews/:reviewId', extra.forceDeleteReview);
 router.get('/notifications', extra.getAllNotificationsAdmin);

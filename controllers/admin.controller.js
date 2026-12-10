@@ -263,6 +263,36 @@ exports.setUserBanStatus = async (req, res) => {
   }
 };
 
+// PUT /api/admin/users/:userId/verify-phone   body: { verified: true|false }
+// ადმინს შეუძლია ხელით დაადასტუროს ნომერი (ან დადასტურება მოუხსნას)
+exports.setPhoneVerified = async (req, res) => {
+  try {
+    const verified = !!(req.body && req.body.verified);
+
+    const update = verified
+      ? { $set: { phoneVerified: true }, $unset: { smsVerification: '' } } // ძველი OTP აღარ გვჭირდება
+      : { $set: { phoneVerified: false } };
+
+    const user = await User.findByIdAndUpdate(req.params.userId, update, { new: true }).select('-password');
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'მომხმარებელი ვერ მოიძებნა' });
+    }
+
+    res.json({
+      success: true,
+      user,
+      message: verified ? 'ნომერი დადასტურდა' : 'ნომრის დადასტურება მოიხსნა'
+    });
+  } catch (error) {
+    console.error('ADMIN SET PHONE VERIFIED ERROR:', error);
+    if (error.name === 'CastError') {
+      return res.status(404).json({ success: false, message: 'მომხმარებელი ვერ მოიძებნა' });
+    }
+    res.status(500).json({ success: false, message: 'ოპერაცია ვერ შესრულდა' });
+  }
+};
+
 // DELETE /api/admin/users/:userId  — user + მისი ყველა მონაცემი (cascade)
 exports.deleteUser = async (req, res) => {
   try {
