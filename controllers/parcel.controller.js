@@ -9,6 +9,14 @@ const MAX_HANDOVER_PHOTOS_PER_STAGE = 3;
 // 🚗 მგზავრობის "ღია" სტატუსები — საჯაროდ ჩანს და ახალ ნივთს იღებს
 const OPEN_TRIP_STATUSES = ['pending', 'active', 'in-progress'];
 
+// ✏️ ტელეფონის ვალიდაცია (ფრონტის isValidPhone-ის ანალოგი, ჰარების გარეშე)
+const PHONE_REGEX = /^(\+995)?5\d{8}$/;
+
+// ✏️ "დღეს" თბილისის დროით (UTC+4) YYYY-MM-DD ფორმატში (Render UTC-ზე მუშაობს)
+function tbilisiTodayStr() {
+  return new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 async function notifyUser(req, userId, payload) {
   try {
     if (!userId || !payload) {
@@ -280,8 +288,9 @@ exports.getUserRequests = async (req, res) => {
 
     // ✅ დასრულებული (delivered) განცხადებები აქედან ქრება და
     // "გაგზავნილი ნივთების" ისტორიაში (my-sent-completed) გადადის
+    // ✏️ რედაქტირებისთვის საჭირო ველებიც ბრუნდება
     const requests = await Parcel.find({ senderId: userId, status: { $ne: 'delivered' } })
-      .select('_id from to weight value status createdAt images')
+      .select('_id from to weight value status createdAt images shipDate description senderPhone recipientPhone notes')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -391,6 +400,186 @@ exports.updateParcelStatus = async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'სტატუსის განახლება ვერ მოხერხდა'
+    });
+  }
+};
+
+// ============================================
+// SENDER - განცხადების რედაქტირება (მხოლოდ pending)
+// ============================================
+// ✏️ PUT /api/parcels/request/:requestId
+
+exports.updateParcelRequest = async (req, res) => {
+  try {
+    const { requestId } = req.params;
+    const body = req.body || {};
+
+    const parcel = await Parcel.findById(requestId);
+    if (!parcel) {
+      return res.status(404).json({
+        success: false,
+        message: 'განცხადება ვერ მოიძებნა'
+      });
+    }
+
+    if (parcel.senderId.toString() !== String(req.userId)) {
+      return res.status(403).json({
+        success: false,
+        message: 'თქვენ არ გაქვთ ამ განცხადების რედაქტირების უფლება'
+      });
+    }
+
+    if (parcel.status && parcel.status !== 'pending') {
+      return res.status(400).json({
+        success: false,
+        message: 'განცხადების რედაქტირება შეუძლებელია — მძღოლი უკვე დათანხმდა'
+      });
+    }
+
+    // ✅ მხოლოდ დაშვებული ველები (images, status, senderId და სხვა არ იცვლება)
+    const updates = {};
+
+    const from = body.from !== undefined ? String(body.from).trim() : parcel.from;
+    const to = body.to !== undefined ? String(body.to).trim() : parcel.to;
+
+    if (!from || !to || from === to) {
+      return res.status(400).json({
+        success: false,
+        message: 'მარშრუტი ვალიდი არ არის'
+      });
+    }
+    updates.from = from;
+    updates.to = to;
+
+    if (body.weight !== undefined) {
+      const weight = Number(body.weight);
+      if (!Number.isFinite(weight) || weight < 0.1 || weight > 300) {
+        return res.status(400).json({
+          success: false,
+          message: 'წონა უნდა იყოს 0.1 - 300 კგ'
+        });
+      }
+      updates.weight = weight;
+    }
+
+    if (body.value !== undefined) {
+      const value = Number(body.value);
+      if (!Number.isFinite(value) || value < 1 || value > 1000000) {
+        return res.status(400).json({
+          success: false,
+          message: 'ღირებულება უნდა იყოს 1 - 1,000,000 ₾'
+        });
+      }
+      updates.value = value;
+    }
+
+    if (body.shipDate !== undefined) {
+      const newDate = new Date(body.shipDate);
+      if (isNaN(newDate.getTime())) {
+        return res.status(400).json({
+          success: false,
+          message: 'თარიღი ვალიდური არ არის'
+        });
+      }
+
+      const newStr = newDate.toISOString().slice(0, 10);
+      const oldStr = parcel.shipDate ? new Date(parcel.shipDate).toISOString().slice(0, 10) : '';
+
+      // წარსული თარიღი დაშვებულია მხოლოდ თუ თარიღი არ შეუცვლია
+      if (newStr !== oldStr && newStr < tbilisiTodayStr()) {
+        return res.status(400).json({
+          success: false,
+          message: 'გაგზავნის თარიღი არ შეიძლება იყოს წარსულში'
+        });
+      }
+      updates.shipDate = newDate;
+    }
+
+    if (body.senderPhone !== undefined) {
+      const phone = String(body.senderPhone).replace(/\s/g, '');
+      if (!PHONE_REGEX.test(phone)) {
+        return res.status(400).json({
+          success: false,
+          message: 'გამგზავნის ტელეფონი არასწორია'
+        });
+      }
+      updates.senderPhone = phone;
+    }
+
+    if (body.recipientPhone !== undefined) {
+      const phone = String(body.recipientPhone).replace(/\s/g, '');
+      if (!PHONE_REGEX.test(phone)) {
+        return res.status(400).json({
+          success: false,
+          message: 'მიმღების ტელეფონი არასწორია'
+        });
+      }
+      updates.recipientPhone = phone;
+    }
+
+    if (body.description !== undefined) {
+      const description = String(body.description).trim();
+      if (description.length > 500) {
+        return res.status(400).json({
+          success: false,
+          message: 'აღწერა არ უნდა აღემატებოდეს 500 სიმბოლოს'
+        });
+      }
+      updates.description = description;
+    }
+
+    if (body.notes !== undefined) {
+      const notes = String(body.notes).trim();
+      if (notes.length > 500) {
+        return res.status(400).json({
+          success: false,
+          message: 'შენიშვნა არ უნდა აღემატებოდეს 500 სიმბოლოს'
+        });
+      }
+      updates.notes = notes;
+    }
+
+    // ატომური განახლება: თუ ამასობაში მძღოლი დათანხმდა (status შეიცვალა),
+    // განახლება არ მოხდება
+    const updated = await Parcel.findOneAndUpdate(
+      {
+        _id: requestId,
+        senderId: req.userId,
+        status: 'pending'
+      },
+      { $set: updates },
+      { new: true, runValidators: true }
+    ).lean();
+
+    if (!updated) {
+      return res.status(400).json({
+        success: false,
+        message: 'განცხადების რედაქტირება შეუძლებელია — მისი სტატუსი შეიცვალა'
+      });
+    }
+
+    res.json({
+      success: true,
+      data: updated,
+      message: 'განცხადება წარმატებით განახლდა'
+    });
+  } catch (error) {
+    console.error('Error updating parcel request:', error);
+    if (error.name === 'CastError') {
+      return res.status(404).json({
+        success: false,
+        message: 'განცხადება ვერ მოიძებნა'
+      });
+    }
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({
+        success: false,
+        message: error.message || 'მონაცემები ვალიდური არ არის'
+      });
+    }
+    res.status(500).json({
+      success: false,
+      message: 'განცხადების განახლება ვერ მოხერხდა'
     });
   }
 };

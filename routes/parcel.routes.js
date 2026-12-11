@@ -21,6 +21,7 @@ router.post(
 
 router.get('/my-requests', authMiddleware, parcelController.getUserRequests);
 router.get('/request/:requestId', parcelController.getParcelRequestById);
+router.put('/request/:requestId', authMiddleware, parcelController.updateParcelRequest); // ✏️ რედაქტირება
 router.put('/request/:requestId/status', authMiddleware, parcelController.updateParcelStatus);
 router.post('/request/:requestId/republish', authMiddleware, parcelController.republishRequest);
 router.delete('/request/:requestId', authMiddleware, parcelController.deleteParcelRequest);
