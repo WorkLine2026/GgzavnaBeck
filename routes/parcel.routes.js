@@ -3,12 +3,18 @@
 const express = require('express');
 const router = express.Router();
 const parcelController = require('../controllers/parcel.controller');
+const pricingController = require('../controllers/pricing.controller'); // 💰 ფასი
 const reviewController = require('../controllers/review.controller'); // ⭐ რეიტინგი
 const authMiddleware = require('../middleware/auth.middleware');
 const { imageUpload } = require('../middleware/upload.middleware');
+const {
+  validateTripPriceOnCreate,
+  validateTripPriceOnUpdate
+} = require('../middleware/tripPricing.middleware'); // 💰 ფასი
 
 
 router.get('/recent-requests', parcelController.getRecentRequests);
+router.get('/pricing/config', pricingController.getPricingConfig); // 💰 საჯარო ტარიფები
 router.get('/driver/recent-trips', parcelController.getRecentTrips);
 router.get('/driver/trip/:tripId', parcelController.getTripDetailsPublic);
 
@@ -30,6 +36,7 @@ router.post(
   '/driver/create-trip',
   authMiddleware,
   imageUpload.array('images', 3),
+  validateTripPriceOnCreate, // 💰 ფასის ვალიდაცია (multipart body-ს დაპარსვის შემდეგ)
   parcelController.createTrip
 );
 
@@ -43,7 +50,7 @@ router.put('/driver/pickup-requests/:requestId/respond', authMiddleware, parcelC
 router.delete('/driver/pickup-requests/:requestId', authMiddleware, parcelController.deleteTripPickupRequest);
 router.post('/driver/:tripId/pickup-request', authMiddleware, parcelController.sendTripPickupRequest);
 router.get('/driver/:tripId', authMiddleware, parcelController.getTrip);
-router.put('/driver/:tripId', authMiddleware, parcelController.updateTrip);
+router.put('/driver/:tripId', authMiddleware, validateTripPriceOnUpdate, parcelController.updateTrip); // 💰 ფასის ვალიდაცია
 router.put('/driver/:tripId/cancel', authMiddleware, parcelController.cancelTrip);
 router.put('/driver/:tripId/complete', authMiddleware, parcelController.completeTrip);
 router.delete('/driver/:tripId', authMiddleware, parcelController.deleteTrip);

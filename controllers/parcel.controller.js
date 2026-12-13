@@ -702,6 +702,9 @@ exports.deleteParcelRequest = async (req, res) => {
 // ============================================
 // DRIVER - ტრიპის შექმნა
 // ============================================
+// 💰 ფასი: "შეთანხმებით" = pricePerKg არ არის გადმოცემული (→ null).
+// ზღვრის (+30%) შემოწმებას tripPricing.middleware აკეთებს კონტროლერამდე;
+// აქ რჩება ძირითადი ვალიდაცია, რომ middleware-ის გარეშეც არასწორი ფასი არ გაიაროს.
 
 exports.createTrip = async (req, res) => {
   try {
@@ -733,7 +736,12 @@ exports.createTrip = async (req, res) => {
       });
     }
 
-    if (pricePerKg < 0.1) {
+    // 💰 ფასი სურვილისამებრია: null/undefined/'' = "შეთანხმებით".
+    // (ძველი `pricePerKg < 0.1` null-ზე true-ს აბრუნებდა და "შეთანხმებით" ეჯახებოდა)
+    const priceMissing =
+      pricePerKg === undefined || pricePerKg === null || pricePerKg === '';
+
+    if (!priceMissing && !(Number(pricePerKg) >= 0.1)) {
       return res.status(400).json({
         success: false,
         message: 'ფასი უნდა იყოს მინიმუმ 0.1 ₾/კგ'
@@ -759,7 +767,7 @@ exports.createTrip = async (req, res) => {
       to,
       departureDate: new Date(departureDate),
       availableSpace,
-      pricePerKg,
+      pricePerKg: priceMissing ? null : Number(pricePerKg),
       personalNumber,
       senderPhone,
       carModel: carModel || '',
@@ -925,6 +933,8 @@ exports.getTripDetailsPublic = async (req, res) => {
 // ============================================
 // DRIVER - ტრიპის განახლება
 // ============================================
+// 💰 pricePerKg-ის ვალიდაციას (ზღვარი, უცნობი ქალაქი) tripPricing.middleware აკეთებს
+// კონტროლერამდე და ფასს ნორმალიზებულს (number | null) გვიგზავნის.
 
 exports.updateTrip = async (req, res) => {
   try {

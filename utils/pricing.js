@@ -1,0 +1,242 @@
+// 📂 backend/utils/pricing.js
+//
+// ფასის სისტემის ერთადერთი "ჭეშმარიტების წყარო" ბექზე.
+// ფრონტის pricing.service.ts ზუსტად ამავე ფორმულას იმეორებს (მხოლოდ პრევიუსთვის);
+// საბოლოო გადაწყვეტილებას ყოველთვის ბექი იღებს.
+//
+// ფორმულა:
+//   მანძილი (კმ)   = Haversine × roadFactor
+//   რეკომენდებული  = max( round(მანძილი × ratePerKgKm, roundingStep), minPricePerKg )
+//   ზედა ზღვარი    = რეკომენდებული × (1 + maxMarkupPercent / 100)
+//   სავარაუდო ჯამი = max(minTotalCharge, წონა × ₾/კგ)
+
+const PricingConfig = require('../models/PricingConfig');
+const CITY_COORDINATES = require('../data/cityCoordinates');
+
+const DEFAULT_PRICING_CONFIG = Object.freeze({
+  enabled: true,
+  ratePerKgKm: 0.0012,
+  roadFactor: 1.3,
+  minPricePerKg: 0.1,
+  minTotalCharge: 5,
+  maxMarkupPercent: 30,
+  roundingStep: 0.05
+});
+
+// ჩვეულებრივი ვალიდაცია (enabled=false-ზეც მოქმედებს)
+const ABSOLUTE_MIN_PRICE_PER_KG = 0.1;
+const ABSOLUTE_MAX_PRICE_PER_KG = 100; // "სისულელისგან" დაცვა
+
+const CACHE_TTL_MS = 60 * 1000;
+
+let cachedConfig = null;
+let cachedAt = 0;
+
+// ---------- დამხმარე ----------
+
+const norm = (v) => String(v === undefined || v === null ? '' : v).trim();
+const round2 = (n) => Math.round(n * 100) / 100;
+
+function roundToStep(value, step) {
+  if (!step || step <= 0) return round2(value);
+  return round2(Math.round(value / step) * step);
+}
+
+function getCityCoords(city) {
+  const name = norm(city);
+  // hasOwnProperty — რომ "constructor"/"__proto__" ტიპის ტექსტი ქალაქად არ ჩაითვალოს
+  return Object.prototype.hasOwnProperty.call(CITY_COORDINATES, name)
+    ? CITY_COORDINATES[name]
+    : null;
+}
+
+function haversineKm(a, b) {
+  const R = 6371;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b[0] - a[0]);
+  const dLon = toRad(b[1] - a[1]);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a[0])) * Math.cos(toRad(b[0])) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// ---------- კონფიგურაცია ----------
+
+function normalizeConfig(raw) {
+  const src = raw || {};
+  const num = (value, fallback, { min = 0, allowZero = false } = {}) => {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    if (allowZero ? n < min : n <= 0 || n < min) return fallback;
+    return n;
+  };
+
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_PRICING_CONFIG.enabled,
+    ratePerKgKm: num(src.ratePerKgKm, DEFAULT_PRICING_CONFIG.ratePerKgKm),
+    roadFactor: num(src.roadFactor, DEFAULT_PRICING_CONFIG.roadFactor, { min: 1 }),
+    minPricePerKg: num(src.minPricePerKg, DEFAULT_PRICING_CONFIG.minPricePerKg, { min: ABSOLUTE_MIN_PRICE_PER_KG }),
+    minTotalCharge: num(src.minTotalCharge, DEFAULT_PRICING_CONFIG.minTotalCharge, { allowZero: true }),
+    maxMarkupPercent: num(src.maxMarkupPercent, DEFAULT_PRICING_CONFIG.maxMarkupPercent, { allowZero: true }),
+    roundingStep: num(src.roundingStep, DEFAULT_PRICING_CONFIG.roundingStep, { min: 0.01 })
+  };
+}
+
+async function getPricingConfig() {
+  const now = Date.now();
+  if (cachedConfig && now - cachedAt < CACHE_TTL_MS) {
+    return cachedConfig;
+  }
+
+  try {
+    let doc = await PricingConfig.findOne({ key: 'default' }).lean();
+
+    if (!doc) {
+      try {
+        doc = (await PricingConfig.create({ key: 'default', ...DEFAULT_PRICING_CONFIG })).toObject();
+      } catch (createErr) {
+        // პარალელურად სხვა მოთხოვნამ უკვე შექმნა (unique key)
+        doc = await PricingConfig.findOne({ key: 'default' }).lean();
+      }
+    }
+
+    cachedConfig = normalizeConfig(doc);
+    cachedAt = now;
+    return cachedConfig;
+  } catch (error) {
+    console.error('❌ getPricingConfig error:', error);
+    // ბაზის პრობლემისას ძველ cache-ს ან default-ებს ვიყენებთ — ფასის გამო შექმნა არ უნდა გაჩერდეს
+    return cachedConfig || normalizeConfig(DEFAULT_PRICING_CONFIG);
+  }
+}
+
+function invalidatePricingCache() {
+  cachedConfig = null;
+  cachedAt = 0;
+}
+
+function toPublicConfig(config) {
+  return {
+    enabled: config.enabled,
+    ratePerKgKm: config.ratePerKgKm,
+    roadFactor: config.roadFactor,
+    minPricePerKg: config.minPricePerKg,
+    minTotalCharge: config.minTotalCharge,
+    maxMarkupPercent: config.maxMarkupPercent,
+    roundingStep: config.roundingStep
+  };
+}
+
+// ---------- გამოთვლა ----------
+
+/**
+ * @returns {null | { distanceKm, recommendedPerKg, maxPerKg }}
+ * null → ქალაქი უცნობია, ან from === to
+ */
+function calcRecommendation(config, from, to) {
+  if (!norm(from) || !norm(to) || norm(from) === norm(to)) return null;
+
+  const a = getCityCoords(from);
+  const b = getCityCoords(to);
+  if (!a || !b) return null;
+
+  const distanceKm = Math.round(haversineKm(a, b) * config.roadFactor);
+  const raw = distanceKm * config.ratePerKgKm;
+  const recommendedPerKg = round2(
+    Math.max(roundToStep(raw, config.roundingStep), config.minPricePerKg)
+  );
+  const maxPerKg = round2(recommendedPerKg * (1 + config.maxMarkupPercent / 100));
+
+  return { distanceKm, recommendedPerKg, maxPerKg };
+}
+
+function estimateTotal(config, weightKg, pricePerKg) {
+  const w = Number(weightKg);
+  const p = Number(pricePerKg);
+  if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(p) || p <= 0) return null;
+  return round2(Math.max(config.minTotalCharge, w * p));
+}
+
+// ---------- ვალიდაცია ----------
+
+/**
+ * body-დან მოსული pricePerKg-ის გარჩევა.
+ * @returns {{negotiable:true} | {value:number} | {error:string}}
+ * undefined / null / '' / 'null' → "შეთანხმებით"
+ */
+function parsePriceInput(raw) {
+  if (raw === undefined || raw === null) return { negotiable: true };
+
+  if (typeof raw === 'string') {
+    const t = raw.trim();
+    if (t === '' || t === 'null' || t === 'undefined') return { negotiable: true };
+    const v = Number(t.replace(',', '.'));
+    return Number.isFinite(v) ? { value: v } : { error: 'ფასი არასწორია' };
+  }
+
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? { value: raw } : { error: 'ფასი არასწორია' };
+  }
+
+  return { error: 'ფასი არასწორია' };
+}
+
+const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extra });
+
+/**
+ * ფიქსირებული ფასის ვალიდაცია.
+ * - ჩვეულებრივი შემოწმებები ყოველთვის მოქმედებს (enabled-ისგან დამოუკიდებლად)
+ * - ავტომატური ზღვარი + უცნობი ქალაქის წესი მხოლოდ config.enabled=true-ზე
+ * - options.skipLimit — უცვლელი ძველი ფასის შენახვისას ზღვარს არ ვამოწმებთ
+ */
+function validateFixedPrice(config, from, to, price, options = {}) {
+  if (!Number.isFinite(price) || price <= 0) {
+    return fail('INVALID_PRICE', 'ფასი არასწორია');
+  }
+  if (price < ABSOLUTE_MIN_PRICE_PER_KG) {
+    return fail('PRICE_TOO_LOW', `ფასი უნდა იყოს მინიმუმ ${ABSOLUTE_MIN_PRICE_PER_KG} ₾/კგ`);
+  }
+  if (price > ABSOLUTE_MAX_PRICE_PER_KG) {
+    return fail('PRICE_TOO_HIGH', `ფასი არ უნდა აღემატებოდეს ${ABSOLUTE_MAX_PRICE_PER_KG} ₾/კგ-ს`);
+  }
+
+  const rounded = round2(price);
+
+  if (options.skipLimit || !config.enabled) {
+    return { ok: true, price: rounded };
+  }
+
+  const rec = calcRecommendation(config, from, to);
+  if (!rec) {
+    return fail(
+      'UNKNOWN_ROUTE',
+      'ამ მარშრუტისთვის ფიქსირებული ფასის დაწესება შეუძლებელია — აირჩიეთ „ფასი შეთანხმებით“'
+    );
+  }
+
+  if (rounded > rec.maxPerKg + 1e-9) {
+    return fail(
+      'PRICE_LIMIT_EXCEEDED',
+      `ფასი ვერ იქნება ${rec.maxPerKg.toFixed(2)} ₾/კგ-ზე მეტი (რეკომენდებული: ${rec.recommendedPerKg.toFixed(2)} ₾/კგ)`,
+      { recommendedPerKg: rec.recommendedPerKg, maxPerKg: rec.maxPerKg }
+    );
+  }
+
+  return { ok: true, price: rounded };
+}
+
+module.exports = {
+  DEFAULT_PRICING_CONFIG,
+  ABSOLUTE_MIN_PRICE_PER_KG,
+  ABSOLUTE_MAX_PRICE_PER_KG,
+  norm,
+  round2,
+  getPricingConfig,
+  invalidatePricingCache,
+  toPublicConfig,
+  calcRecommendation,
+  estimateTotal,
+  parsePriceInput,
+  validateFixedPrice
+};
