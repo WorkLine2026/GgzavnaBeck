@@ -2,6 +2,7 @@ const { Parcel, DriverTrip, PickupOffer, TripPickupRequest } = require('../model
 const Notification = require('../models/Notification');
 const User = require('../models/User'); // ✅ NEW — ⚠️ შეამოწმე path, თუ სხვაგვარადაა
 const { uploadManyToCloudinary } = require('../utils/uploadToCloudinary');
+const { getPricingConfig, resolveParcelPrice, calcParcelRecommendation } = require('../utils/pricing');
 
 // 📸 ერთ ეტაპზე (აღება/ჩაბარება) ერთ მხარეს მაქსიმუმ რამდენი ფოტო შეუძლია
 const MAX_HANDOVER_PHOTOS_PER_STAGE = 3;
@@ -11,6 +12,9 @@ const OPEN_TRIP_STATUSES = ['pending', 'active', 'in-progress'];
 
 // ✏️ ტელეფონის ვალიდაცია (ფრონტის isValidPhone-ის ანალოგი, ჰარების გარეშე)
 const PHONE_REGEX = /^(\+995)?5\d{8}$/;
+
+// 📏 გზავნილის დასაშვები ზომები
+const PARCEL_SIZES = ['small', 'medium', 'large', 'xlarge'];
 
 // ✏️ "დღეს" თბილისის დროით (UTC+4) YYYY-MM-DD ფორმატში (Render UTC-ზე მუშაობს)
 function tbilisiTodayStr() {
@@ -135,7 +139,7 @@ exports.getRecentRequests = async (req, res) => {
     // ✅ მხოლოდ ღია (pending) განცხადებები — მიღებული/დასრულებული აღარ ჩანს
     const requests = await Parcel.find({ status: 'pending' })
       .populate('senderId', 'firstName lastName email')
-      .select('_id from to weight value status createdAt senderId images')
+      .select('_id from to weight value status createdAt senderId images size offeredPrice priceMode')
       .sort({ createdAt: -1 })
       .limit(6)
       .lean();
@@ -195,19 +199,17 @@ exports.getRecentTrips = async (req, res) => {
 
 exports.createParcelRequest = async (req, res) => {
   try {
-    const {
-      from,
-      to,
-      shipDate,
-      description,
-      weight,
-      value,
-      notes,
-      senderPhone,
-      recipientPhone,
-      status
-    } = req.body;
+    const body = req.body || {};
 
+    const from = String(body.from || '').trim();
+    const to = String(body.to || '').trim();
+    const description = String(body.description || '').trim();
+    const notes = String(body.notes || '').trim();
+    const senderPhone = String(body.senderPhone || '').replace(/\s/g, '');
+    const recipientPhone = String(body.recipientPhone || '').replace(/\s/g, '');
+    const weight = Number(body.weight);
+
+    // ---------- მარშრუტი ----------
     if (!from || !to || from === to) {
       return res.status(400).json({
         success: false,
@@ -215,21 +217,101 @@ exports.createParcelRequest = async (req, res) => {
       });
     }
 
-    if (weight < 0.1 || weight > 300) {
+    // ---------- წონა ----------
+    if (!Number.isFinite(weight) || weight < 0.1 || weight > 300) {
       return res.status(400).json({
         success: false,
         message: 'წონა უნდა იყოს 0.1 - 300 კგ'
       });
     }
 
-    if (value < 1 || value > 1000000) {
+    // ---------- აღწერა ----------
+    if (!description) {
       return res.status(400).json({
         success: false,
-        message: 'ღირებულება უნდა იყოს 1 - 1,000,000 ₾'
+        message: 'აღწერის შევსება აუცილებელია'
+      });
+    }
+    if (description.length > 500 || notes.length > 500) {
+      return res.status(400).json({
+        success: false,
+        message: 'აღწერა/შენიშვნა არ უნდა აღემატებოდეს 500 სიმბოლოს'
       });
     }
 
+    // ---------- ნივთის ღირებულება (არასავალდებულო) ----------
+    let value;
+    const rawValue = body.value;
+    if (rawValue !== undefined && rawValue !== null && String(rawValue).trim() !== '') {
+      value = Number(rawValue);
+      if (!Number.isFinite(value) || value < 1 || value > 1000000) {
+        return res.status(400).json({
+          success: false,
+          message: 'ღირებულება უნდა იყოს 1 - 1,000,000 ₾'
+        });
+      }
+    }
 
+    // ---------- ზომა (არასავალდებულო) ----------
+    let size;
+    if (body.size !== undefined && body.size !== null && String(body.size).trim() !== '') {
+      size = String(body.size).trim();
+      if (!PARCEL_SIZES.includes(size)) {
+        return res.status(400).json({
+          success: false,
+          message: 'ზომა ვალიდური არ არის'
+        });
+      }
+    }
+
+    // ---------- ტელეფონები ----------
+    if (!PHONE_REGEX.test(senderPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: 'თქვენი ტელეფონი ვალიდი არ არის'
+      });
+    }
+    if (!PHONE_REGEX.test(recipientPhone)) {
+      return res.status(400).json({
+        success: false,
+        message: 'მიმღების ტელეფონი ვალიდი არ არის'
+      });
+    }
+
+    // ---------- თარიღი ----------
+    const parsedDate = new Date(body.shipDate);
+    if (!body.shipDate || isNaN(parsedDate.getTime())) {
+      return res.status(400).json({
+        success: false,
+        message: 'თარიღი ვალიდური არ არის'
+      });
+    }
+    if (parsedDate.toISOString().slice(0, 10) < tbilisiTodayStr()) {
+      return res.status(400).json({
+        success: false,
+        message: 'თარიღი უნდა იყოს დღეს ან მის შემდეგ'
+      });
+    }
+
+    // ---------- 💰 ფასი: რეკომენდაციას და priceMode-ს სერვერი ადგენს ----------
+    const config = await getPricingConfig();
+    const priceResult = resolveParcelPrice(config, {
+      from,
+      to,
+      weight,
+      offeredPrice: body.offeredPrice,
+      negotiable: body.priceMode === 'negotiable'
+    });
+
+    if (!priceResult.ok) {
+      return res.status(400).json({
+        success: false,
+        code: priceResult.code,
+        message: priceResult.message
+      });
+    }
+
+    // ---------- ფოტოები ----------
     let imageUrls = [];
     try {
       imageUrls = await uploadManyToCloudinary(req.files, 'ggzavna/parcels');
@@ -247,13 +329,17 @@ exports.createParcelRequest = async (req, res) => {
       recipientPhone,
       from,
       to,
-      shipDate: new Date(shipDate),
+      shipDate: parsedDate,
       description,
       weight,
       value,
-      notes: notes || '',
+      size,
+      offeredPrice: priceResult.offeredPrice,
+      priceMode: priceResult.priceMode,
+      recommendedPrice: priceResult.recommendedPrice,
+      notes,
       images: imageUrls,
-      status: status || 'pending',
+      status: 'pending',
       createdAt: new Date()
     });
 
@@ -267,6 +353,12 @@ exports.createParcelRequest = async (req, res) => {
     });
   } catch (error) {
     console.error('Error creating parcel request:', error);
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({
+        success: false,
+        message: error.message || 'მონაცემები ვალიდური არ არის'
+      });
+    }
     res.status(500).json({
       success: false,
       message: 'განცხადება ვერ დამატდა'
@@ -288,9 +380,9 @@ exports.getUserRequests = async (req, res) => {
 
     // ✅ დასრულებული (delivered) განცხადებები აქედან ქრება და
     // "გაგზავნილი ნივთების" ისტორიაში (my-sent-completed) გადადის
-    // ✏️ რედაქტირებისთვის საჭირო ველებიც ბრუნდება
+    // ✏️ რედაქტირებისთვის საჭირო ველებიც ბრუნდება (ფასი და ზომაც)
     const requests = await Parcel.find({ senderId: userId, status: { $ne: 'delivered' } })
-      .select('_id from to weight value status createdAt images shipDate description senderPhone recipientPhone notes')
+      .select('_id from to weight value status createdAt images shipDate description senderPhone recipientPhone notes size offeredPrice priceMode recommendedPrice')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -438,6 +530,7 @@ exports.updateParcelRequest = async (req, res) => {
 
     // ✅ მხოლოდ დაშვებული ველები (images, status, senderId და სხვა არ იცვლება)
     const updates = {};
+    const unsets = {};
 
     const from = body.from !== undefined ? String(body.from).trim() : parcel.from;
     const to = body.to !== undefined ? String(body.to).trim() : parcel.to;
@@ -451,6 +544,7 @@ exports.updateParcelRequest = async (req, res) => {
     updates.from = from;
     updates.to = to;
 
+    let finalWeight = parcel.weight;
     if (body.weight !== undefined) {
       const weight = Number(body.weight);
       if (!Number.isFinite(weight) || weight < 0.1 || weight > 300) {
@@ -460,17 +554,39 @@ exports.updateParcelRequest = async (req, res) => {
         });
       }
       updates.weight = weight;
+      finalWeight = weight;
     }
 
+    // ნივთის ღირებულება — არასავალდებულო (ცარიელი = მოშორება)
     if (body.value !== undefined) {
-      const value = Number(body.value);
-      if (!Number.isFinite(value) || value < 1 || value > 1000000) {
+      const rawValue = body.value;
+      if (rawValue === null || String(rawValue).trim() === '') {
+        unsets.value = '';
+      } else {
+        const value = Number(rawValue);
+        if (!Number.isFinite(value) || value < 1 || value > 1000000) {
+          return res.status(400).json({
+            success: false,
+            message: 'ღირებულება უნდა იყოს 1 - 1,000,000 ₾'
+          });
+        }
+        updates.value = value;
+      }
+    }
+
+    // ზომა — არასავალდებულო (ცარიელი = მოშორება)
+    if (body.size !== undefined) {
+      const rawSize = body.size === null ? '' : String(body.size).trim();
+      if (rawSize === '') {
+        unsets.size = '';
+      } else if (!PARCEL_SIZES.includes(rawSize)) {
         return res.status(400).json({
           success: false,
-          message: 'ღირებულება უნდა იყოს 1 - 1,000,000 ₾'
+          message: 'ზომა ვალიდური არ არის'
         });
+      } else {
+        updates.size = rawSize;
       }
-      updates.value = value;
     }
 
     if (body.shipDate !== undefined) {
@@ -539,6 +655,52 @@ exports.updateParcelRequest = async (req, res) => {
       updates.notes = notes;
     }
 
+    // ============ 💰 ფასი ============
+    const config = await getPricingConfig();
+
+    const routeOrWeightChanged =
+      from !== parcel.from || to !== parcel.to || Number(finalWeight) !== Number(parcel.weight);
+
+    const priceFieldsSent =
+      body.offeredPrice !== undefined || body.priceMode !== undefined;
+
+    if (priceFieldsSent) {
+      // გამგზავნმა ფასი/რეჟიმი პირდაპირ გამოაგზავნა → სერვერი ხელახლა ადგენს priceMode-ს
+      const priceResult = resolveParcelPrice(config, {
+        from,
+        to,
+        weight: finalWeight,
+        offeredPrice: body.offeredPrice,
+        negotiable: body.priceMode === 'negotiable'
+      });
+
+      if (!priceResult.ok) {
+        return res.status(400).json({
+          success: false,
+          code: priceResult.code,
+          message: priceResult.message
+        });
+      }
+
+      updates.offeredPrice = priceResult.offeredPrice;
+      updates.priceMode = priceResult.priceMode;
+      updates.recommendedPrice = priceResult.recommendedPrice;
+    } else if (routeOrWeightChanged) {
+      // ფასი არ გამოუგზავნია, მაგრამ მარშრუტი/წონა შეიცვალა
+      const rec = calcParcelRecommendation(config, from, to, finalWeight);
+      updates.recommendedPrice = rec ? rec.total : null;
+
+      // ავტომატური ფასი რჩება ავტომატურად; ხელით დაწესებულს/შეთანხმებით რეჟიმს არ ვეხებით
+      if (parcel.priceMode === 'auto' && rec) {
+        updates.offeredPrice = rec.total;
+      }
+    }
+
+    const updateDoc = { $set: updates };
+    if (Object.keys(unsets).length > 0) {
+      updateDoc.$unset = unsets;
+    }
+
     // ატომური განახლება: თუ ამასობაში მძღოლი დათანხმდა (status შეიცვალა),
     // განახლება არ მოხდება
     const updated = await Parcel.findOneAndUpdate(
@@ -547,7 +709,7 @@ exports.updateParcelRequest = async (req, res) => {
         senderId: req.userId,
         status: 'pending'
       },
-      { $set: updates },
+      updateDoc,
       { new: true, runValidators: true }
     ).lean();
 
@@ -1313,7 +1475,9 @@ exports.getAvailableShippings = async (req, res) => {
       },
       status: 'pending',
       acceptedBy: null
-    }).select('from to description weight value shipDate senderPhone senderName status createdAt images').lean();
+    })
+      .select('from to description weight value size offeredPrice priceMode shipDate senderPhone senderName status createdAt images')
+      .lean();
 
     const formattedShippings = shippings.map(parcel => ({
       _id: parcel._id,
@@ -1324,7 +1488,10 @@ exports.getAvailableShippings = async (req, res) => {
         to: parcel.to,
         description: parcel.description,
         weight: parcel.weight,
-        value: parcel.value
+        value: parcel.value,
+        size: parcel.size,
+        offeredPrice: parcel.offeredPrice === undefined ? null : parcel.offeredPrice,
+        priceMode: parcel.priceMode || 'negotiable'
       },
       images: parcel.images || [],
       senderName: parcel.senderName || 'უსახელო გამგზავნელი',
@@ -2283,6 +2450,8 @@ exports.sendTripPickupRequest = async (req, res) => {
           description: 'ნივთი (დეტალები შეთანხმდება მძღოლთან)',
           weight: 1,
           value: 1,
+          offeredPrice: null,
+          priceMode: 'negotiable',
           notes: message || '',
           images: [],
           status: 'pending',

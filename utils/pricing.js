@@ -1,14 +1,21 @@
 // 📂 backend/utils/pricing.js
 //
 // ფასის სისტემის ერთადერთი "ჭეშმარიტების წყარო" ბექზე.
-// ფრონტის pricing.service.ts ზუსტად ამავე ფორმულას იმეორებს (მხოლოდ პრევიუსთვის);
-// საბოლოო გადაწყვეტილებას ყოველთვის ბექი იღებს.
+// ფრონტის pricing.service.ts და send-parcel-component ზუსტად ამავე ფორმულას იმეორებს
+// (მხოლოდ პრევიუსთვის); საბოლოო გადაწყვეტილებას ყოველთვის ბექი იღებს.
 //
-// ფორმულა:
+// 🚗 მგზავრობა (ფასი კგ-ზე):
 //   მანძილი (კმ)   = Haversine × roadFactor
 //   რეკომენდებული  = max( round(მანძილი × ratePerKgKm, roundingStep), minPricePerKg )
 //   ზედა ზღვარი    = ფიქსირებული 6 ₾/კგ (ABSOLUTE_MAX_PRICE_PER_KG)
 //   სავარაუდო ჯამი = max(minTotalCharge, წონა × ₾/კგ)
+//
+// 📦 გზავნილი (საერთო ფასი, გამგზავნი ადგენს):
+//   მანძილი (კმ) = Haversine × roadFactor
+//   ზომა         = წონიდან (PARCEL_TIERS): ≤1 პატარა, ≤5 საშუალო, ≤15 დიდი, დანარჩენი ძალიან დიდი
+//   total        = საწყისი[ზომა] + მანძილი × ტარიფი[ზომა] + (წონა − 25) × 1 ₾ (მხოლოდ 25 კგ-ს ზემოთ)
+//                  დამრგვალებული PARCEL_ROUND_STEP-ზე
+//   მინიმუმი     = საწყისი[ზომა] (შეთანხმებით რეჟიმი ამას არ ეხება)
 
 const PricingConfig = require('../models/PricingConfig');
 const CITY_COORDINATES = require('../data/cityCoordinates');
@@ -25,7 +32,21 @@ const DEFAULT_PRICING_CONFIG = Object.freeze({
 
 // ჩვეულებრივი ვალიდაცია (enabled=false-ზეც მოქმედებს)
 const ABSOLUTE_MIN_PRICE_PER_KG = 0.1;
-const ABSOLUTE_MAX_PRICE_PER_KG = 6; // ✅ მაქსიმალური ფასი კგ-ზე
+const ABSOLUTE_MAX_PRICE_PER_KG = 6; // ✅ მაქსიმალური ფასი კგ-ზე (მგზავრობა)
+
+// 📦 გზავნილის ზომები და ტარიფები (უნდა ემთხვეოდეს ფრონტის PARCEL_TIERS-ს)
+const PARCEL_TIERS = Object.freeze([
+  { id: 'small',  label: 'პატარა',      maxWeight: 1,        base: 5,  perKm: 0.01 },
+  { id: 'medium', label: 'საშუალო',     maxWeight: 5,        base: 8,  perKm: 0.02 },
+  { id: 'large',  label: 'დიდი',        maxWeight: 15,       base: 15, perKm: 0.04 },
+  { id: 'xlarge', label: 'ძალიან დიდი', maxWeight: Infinity, base: 30, perKm: 0.08 }
+]);
+const PARCEL_XLARGE_FREE_KG = 25;     // ამ წონამდე დამატებითი ხარჯი არ არის
+const PARCEL_EXTRA_PER_KG = 1;        // ₾ თითო კგ-ზე 25 კგ-ს ზემოთ
+const PARCEL_ROUND_STEP = 0.5;        // ფასი ამ ბიჯით მრგვალდება
+
+// 📦 გზავნილის საერთო ფასის მხოლოდ ტექნიკური ზღვარი (შეცდომით დამატებული ზედმეტი ნულებისგან დასაცავად)
+const MAX_PARCEL_PRICE = 100000;
 
 const CACHE_TTL_MS = 60 * 1000;
 
@@ -59,6 +80,12 @@ function haversineKm(a, b) {
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(a[0])) * Math.cos(toRad(b[0])) * Math.sin(dLon / 2) ** 2;
   return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+/** 📦 წონიდან ზომის (tier) განსაზღვრა */
+function getParcelTier(weightKg) {
+  const w = Number(weightKg);
+  return PARCEL_TIERS.find((t) => w <= t.maxWeight) || PARCEL_TIERS[PARCEL_TIERS.length - 1];
 }
 
 // ---------- კონფიგურაცია ----------
@@ -131,6 +158,7 @@ function toPublicConfig(config) {
 // ---------- გამოთვლა ----------
 
 /**
+ * 🚗 მგზავრობა: ფასი კგ-ზე
  * @returns {null | { distanceKm, recommendedPerKg, maxPerKg }}
  * null → ქალაქი უცნობია, ან from === to
  * maxPerKg ყოველთვის ფიქსირებულია (ABSOLUTE_MAX_PRICE_PER_KG)
@@ -155,6 +183,33 @@ function calcRecommendation(config, from, to) {
   return { distanceKm, recommendedPerKg, maxPerKg };
 }
 
+/**
+ * 📦 გზავნილი: რეკომენდებული საერთო ფასი — ზომა (წონიდან) + მანძილი.
+ * ზუსტად ისე, როგორც send-parcel-component.ts-ის calcRecommendation.
+ * @returns {null | { distanceKm, tier, perKg, total, minTotal }}
+ * null → ქალაქი უცნობია, from === to, ან წონა არასწორია
+ */
+function calcParcelRecommendation(config, from, to, weightKg) {
+  if (!norm(from) || !norm(to) || norm(from) === norm(to)) return null;
+
+  const w = Number(weightKg);
+  if (!Number.isFinite(w) || w <= 0) return null;
+
+  const a = getCityCoords(from);
+  const b = getCityCoords(to);
+  if (!a || !b) return null;
+
+  const distanceKm = Math.round(haversineKm(a, b) * config.roadFactor);
+  const tier = getParcelTier(w);
+
+  const extra = tier.id === 'xlarge' ? Math.max(0, w - PARCEL_XLARGE_FREE_KG) * PARCEL_EXTRA_PER_KG : 0;
+  const raw = tier.base + distanceKm * tier.perKm + extra;
+  const total = round2(Math.max(tier.base, roundToStep(raw, PARCEL_ROUND_STEP)));
+  const perKg = round2(total / w);
+
+  return { distanceKm, tier: tier.id, perKg, total, minTotal: tier.base };
+}
+
 function estimateTotal(config, weightKg, pricePerKg) {
   const w = Number(weightKg);
   const p = Number(pricePerKg);
@@ -165,7 +220,7 @@ function estimateTotal(config, weightKg, pricePerKg) {
 // ---------- ვალიდაცია ----------
 
 /**
- * body-დან მოსული pricePerKg-ის გარჩევა.
+ * body-დან მოსული pricePerKg-ის / offeredPrice-ის გარჩევა.
  * @returns {{negotiable:true} | {value:number} | {error:string}}
  * undefined / null / '' / 'null' → "შეთანხმებით"
  */
@@ -189,7 +244,7 @@ function parsePriceInput(raw) {
 const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extra });
 
 /**
- * ფიქსირებული ფასის ვალიდაცია.
+ * ფიქსირებული ფასის ვალიდაცია (მგზავრობა, ₾/კგ).
  * - მინიმუმი (0.1) და მაქსიმუმი (6 ₾/კგ) ყოველთვის მოქმედებს (enabled-ისგან დამოუკიდებლად)
  * - უცნობი ქალაქის წესი მხოლოდ config.enabled=true-ზე
  * - options.skipLimit — უცვლელი ძველი ფასის შენახვისას მაქსიმუმს არ ვამოწმებთ (თავსებადობა)
@@ -231,17 +286,76 @@ function validateFixedPrice(config, from, to, price, options = {}) {
   return { ok: true, price: rounded };
 }
 
+/**
+ * 📦 გზავნილის საერთო ფასის (₾) ვალიდაცია + priceMode-ის განსაზღვრა.
+ * priceMode-ს ყოველთვის სერვერი ადგენს, კლიენტის მნიშვნელობას არ ვენდობით.
+ *
+ * @param {object} config
+ * @param {{from, to, weight, offeredPrice, negotiable}} input
+ *   negotiable=true → ფასი არ მოითხოვება (მინიმუმი არ მოწმდება)
+ * @returns {{ok:true, offeredPrice:number|null, priceMode:'auto'|'custom'|'negotiable', recommendedPrice:number|null}
+ *          | {ok:false, code, message}}
+ */
+function resolveParcelPrice(config, { from, to, weight, offeredPrice, negotiable }) {
+  const rec = calcParcelRecommendation(config, from, to, weight);
+  const recommendedPrice = rec ? rec.total : null;
+
+  if (negotiable) {
+    return { ok: true, offeredPrice: null, priceMode: 'negotiable', recommendedPrice };
+  }
+
+  const parsed = parsePriceInput(offeredPrice);
+  if (parsed.negotiable || parsed.error) {
+    return fail('PRICE_REQUIRED', 'მიუთითეთ გაგზავნის ფასი ან აირჩიეთ „ფასი შეთანხმებით“');
+  }
+
+  const price = round2(parsed.value);
+  if (!Number.isFinite(price) || price <= 0) {
+    return fail('INVALID_PRICE', 'გაგზავნის ფასი არასწორია');
+  }
+  if (price > MAX_PARCEL_PRICE) {
+    return fail('PRICE_TOO_HIGH', `გაგზავნის ფასი ვერ იქნება ${MAX_PARCEL_PRICE} ₾-ზე მეტი`);
+  }
+
+  // ✅ მინიმუმი: ზომის (წონიდან) საწყისი ფასი
+  const w = Number(weight);
+  if (!Number.isFinite(w) || w <= 0) {
+    return fail('INVALID_WEIGHT', 'წონა არასწორია');
+  }
+  const tier = getParcelTier(w);
+  if (price + 1e-9 < tier.base) {
+    return fail(
+      'PRICE_BELOW_MIN',
+      `„${tier.label}“ ზომის გზავნილის მინიმალური ფასი არის ${tier.base} ₾`,
+      { tier: tier.id, minTotal: tier.base }
+    );
+  }
+
+  const priceMode =
+    recommendedPrice !== null && Math.abs(price - recommendedPrice) < 0.005 ? 'auto' : 'custom';
+
+  return { ok: true, offeredPrice: price, priceMode, recommendedPrice };
+}
+
 module.exports = {
   DEFAULT_PRICING_CONFIG,
   ABSOLUTE_MIN_PRICE_PER_KG,
   ABSOLUTE_MAX_PRICE_PER_KG,
+  PARCEL_TIERS,
+  PARCEL_XLARGE_FREE_KG,
+  PARCEL_EXTRA_PER_KG,
+  PARCEL_ROUND_STEP,
+  MAX_PARCEL_PRICE,
   norm,
   round2,
+  getParcelTier,
   getPricingConfig,
   invalidatePricingCache,
   toPublicConfig,
   calcRecommendation,
+  calcParcelRecommendation,
   estimateTotal,
   parsePriceInput,
-  validateFixedPrice
+  validateFixedPrice,
+  resolveParcelPrice
 };

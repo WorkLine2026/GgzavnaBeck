@@ -59,12 +59,42 @@ const ParcelSchema = new mongoose.Schema({
     min: 0.1,
     max: 300
   },
+
+  // ✅ ნივთის ღირებულება (₾) — არასავალდებულო
   value: {
     type: Number,
-    required: true, // ₾
     min: 1,
-    max: 1000000
+    max: 1000000,
+    default: undefined
   },
+
+  // 📏 ზომა — არასავალდებულო
+  size: {
+    type: String,
+    enum: ['small', 'medium', 'large', 'xlarge'],
+    default: undefined
+  },
+
+  // 💰 გაგზავნის ფასი (₾). null = "ფასი შეთანხმებით"
+  offeredPrice: {
+    type: Number,
+    min: 0.01,
+    default: null
+  },
+
+  // 💰 auto → სისტემის რეკომენდებული | custom → გამგზავნმა შეცვალა | negotiable → შეთანხმებით
+  priceMode: {
+    type: String,
+    enum: ['auto', 'custom', 'negotiable'],
+    default: 'negotiable'
+  },
+
+  // 💰 სისტემის მიერ გამოთვლილი რეკომენდებული ფასი (სტატისტიკისთვის)
+  recommendedPrice: {
+    type: Number,
+    default: null
+  },
+
   notes: {
     type: String,
     default: ''
