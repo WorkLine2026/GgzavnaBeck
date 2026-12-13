@@ -7,7 +7,7 @@
 // ფორმულა:
 //   მანძილი (კმ)   = Haversine × roadFactor
 //   რეკომენდებული  = max( round(მანძილი × ratePerKgKm, roundingStep), minPricePerKg )
-//   ზედა ზღვარი    = რეკომენდებული × (1 + maxMarkupPercent / 100)
+//   ზედა ზღვარი    = ფიქსირებული 6 ₾/კგ (ABSOLUTE_MAX_PRICE_PER_KG)
 //   სავარაუდო ჯამი = max(minTotalCharge, წონა × ₾/კგ)
 
 const PricingConfig = require('../models/PricingConfig');
@@ -19,13 +19,13 @@ const DEFAULT_PRICING_CONFIG = Object.freeze({
   roadFactor: 1.3,
   minPricePerKg: 0.1,
   minTotalCharge: 5,
-  maxMarkupPercent: 30,
+  maxMarkupPercent: 30, // ⚠️ აღარ გამოიყენება ზღვრისთვის (დარჩა თავსებადობისთვის)
   roundingStep: 0.05
 });
 
 // ჩვეულებრივი ვალიდაცია (enabled=false-ზეც მოქმედებს)
 const ABSOLUTE_MIN_PRICE_PER_KG = 0.1;
-const ABSOLUTE_MAX_PRICE_PER_KG = 100; // "სისულელისგან" დაცვა
+const ABSOLUTE_MAX_PRICE_PER_KG = 6; // ✅ მაქსიმალური ფასი კგ-ზე
 
 const CACHE_TTL_MS = 60 * 1000;
 
@@ -133,6 +133,7 @@ function toPublicConfig(config) {
 /**
  * @returns {null | { distanceKm, recommendedPerKg, maxPerKg }}
  * null → ქალაქი უცნობია, ან from === to
+ * maxPerKg ყოველთვის ფიქსირებულია (ABSOLUTE_MAX_PRICE_PER_KG)
  */
 function calcRecommendation(config, from, to) {
   if (!norm(from) || !norm(to) || norm(from) === norm(to)) return null;
@@ -144,9 +145,12 @@ function calcRecommendation(config, from, to) {
   const distanceKm = Math.round(haversineKm(a, b) * config.roadFactor);
   const raw = distanceKm * config.ratePerKgKm;
   const recommendedPerKg = round2(
-    Math.max(roundToStep(raw, config.roundingStep), config.minPricePerKg)
+    Math.min(
+      Math.max(roundToStep(raw, config.roundingStep), config.minPricePerKg),
+      ABSOLUTE_MAX_PRICE_PER_KG
+    )
   );
-  const maxPerKg = round2(recommendedPerKg * (1 + config.maxMarkupPercent / 100));
+  const maxPerKg = ABSOLUTE_MAX_PRICE_PER_KG;
 
   return { distanceKm, recommendedPerKg, maxPerKg };
 }
@@ -186,9 +190,9 @@ const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extr
 
 /**
  * ფიქსირებული ფასის ვალიდაცია.
- * - ჩვეულებრივი შემოწმებები ყოველთვის მოქმედებს (enabled-ისგან დამოუკიდებლად)
- * - ავტომატური ზღვარი + უცნობი ქალაქის წესი მხოლოდ config.enabled=true-ზე
- * - options.skipLimit — უცვლელი ძველი ფასის შენახვისას ზღვარს არ ვამოწმებთ
+ * - მინიმუმი (0.1) და მაქსიმუმი (6 ₾/კგ) ყოველთვის მოქმედებს (enabled-ისგან დამოუკიდებლად)
+ * - უცნობი ქალაქის წესი მხოლოდ config.enabled=true-ზე
+ * - options.skipLimit — უცვლელი ძველი ფასის შენახვისას მაქსიმუმს არ ვამოწმებთ (თავსებადობა)
  */
 function validateFixedPrice(config, from, to, price, options = {}) {
   if (!Number.isFinite(price) || price <= 0) {
@@ -197,11 +201,20 @@ function validateFixedPrice(config, from, to, price, options = {}) {
   if (price < ABSOLUTE_MIN_PRICE_PER_KG) {
     return fail('PRICE_TOO_LOW', `ფასი უნდა იყოს მინიმუმ ${ABSOLUTE_MIN_PRICE_PER_KG} ₾/კგ`);
   }
-  if (price > ABSOLUTE_MAX_PRICE_PER_KG) {
-    return fail('PRICE_TOO_HIGH', `ფასი არ უნდა აღემატებოდეს ${ABSOLUTE_MAX_PRICE_PER_KG} ₾/კგ-ს`);
-  }
 
   const rounded = round2(price);
+
+  if (!options.skipLimit && rounded > ABSOLUTE_MAX_PRICE_PER_KG + 1e-9) {
+    const rec = calcRecommendation(config, from, to);
+    return fail(
+      'PRICE_LIMIT_EXCEEDED',
+      `ფასი ვერ იქნება ${ABSOLUTE_MAX_PRICE_PER_KG.toFixed(2)} ₾/კგ-ზე მეტი`,
+      {
+        recommendedPerKg: rec ? rec.recommendedPerKg : undefined,
+        maxPerKg: ABSOLUTE_MAX_PRICE_PER_KG
+      }
+    );
+  }
 
   if (options.skipLimit || !config.enabled) {
     return { ok: true, price: rounded };
@@ -212,14 +225,6 @@ function validateFixedPrice(config, from, to, price, options = {}) {
     return fail(
       'UNKNOWN_ROUTE',
       'ამ მარშრუტისთვის ფიქსირებული ფასის დაწესება შეუძლებელია — აირჩიეთ „ფასი შეთანხმებით“'
-    );
-  }
-
-  if (rounded > rec.maxPerKg + 1e-9) {
-    return fail(
-      'PRICE_LIMIT_EXCEEDED',
-      `ფასი ვერ იქნება ${rec.maxPerKg.toFixed(2)} ₾/კგ-ზე მეტი (რეკომენდებული: ${rec.recommendedPerKg.toFixed(2)} ₾/კგ)`,
-      { recommendedPerKg: rec.recommendedPerKg, maxPerKg: rec.maxPerKg }
     );
   }
 
