@@ -1,14 +1,6 @@
-// 📂 backend/models/Notification.js
-
 const mongoose = require('mongoose');
 
-// ============================================
-// NOTIFICATION MODEL
-// ============================================
-// ინახავს ყველა "ზოგად" შეტყობინებას (pickup offer-ები, trip
-// pickup request-ები და ა.შ.) — განზრახ არ შეიცავს ჩატის (message)
-// ტიპს, რადგან ჩატის შეტყობინებები ცალკე სისტემით იმართება.
-
+// ჩატის (message) ტიპი განზრახ არ ინახება აქ
 const NotificationSchema = new mongoose.Schema({
   recipientId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -16,7 +8,6 @@ const NotificationSchema = new mongoose.Schema({
     required: true,
     index: true
   },
-
   type: {
     type: String,
     required: true,
@@ -31,48 +22,23 @@ const NotificationSchema = new mongoose.Schema({
       'pickup_offer_sender_confirmed',
       'trip_pickup_request',
       'trip_pickup_request_accepted',
-      'trip_pickup_request_rejected'
-      // ⚠️ განზრახ არ არის აქ 'message'
+      'trip_pickup_request_rejected',
+      'parcel_expiring',
+      'parcel_expired',
+      'parcel_deleted',
+      'trip_expiring', // 🔔 მგზავრობამდე 1 საათით ადრე
+      'trip_expired',
+      'trip_deleted'
     ]
   },
-
-  title: {
-    type: String,
-    required: true
-  },
-  body: {
-    type: String,
-    required: true
-  },
-
-  requestId: {
-    type: mongoose.Schema.Types.ObjectId,
-    default: null
-  },
-  tripId: {
-    type: mongoose.Schema.Types.ObjectId,
-    default: null
-  },
-  offerId: {
-    type: mongoose.Schema.Types.ObjectId,
-    default: null
-  },
-  parcelId: {
-    type: mongoose.Schema.Types.ObjectId,
-    default: null
-  },
-
-  seen: {
-    type: Boolean,
-    default: false,
-    index: true
-  },
-
-  createdAt: {
-    type: Date,
-    default: Date.now,
-    index: true
-  }
+  title: { type: String, required: true },
+  body: { type: String, required: true },
+  requestId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  tripId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  offerId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  parcelId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  seen: { type: Boolean, default: false, index: true },
+  createdAt: { type: Date, default: Date.now, index: true }
 }, {
   collection: 'notifications',
   timestamps: false
@@ -81,10 +47,8 @@ const NotificationSchema = new mongoose.Schema({
 NotificationSchema.index({ recipientId: 1, seen: 1, createdAt: -1 });
 NotificationSchema.index({ recipientId: 1, createdAt: -1 });
 
-// ✅ Overwrite-safe: თუ ეს ფაილი (Windows-ზე path-ის case-სხვაობის
-// ან hot-reload-ის გამო) ერთზე მეტჯერ "შესრულდა", mongoose.model-ის
-// ხელახლა გამოძახება OverwriteModelError-ს ისვრის. ეს guard იყენებს
-// უკვე დარეგისტრირებულ მოდელს, თუ ის უკვე არსებობს.
 module.exports =
   mongoose.models.Notification ||
   mongoose.model('Notification', NotificationSchema);
+
+

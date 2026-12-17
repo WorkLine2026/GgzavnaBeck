@@ -3,6 +3,13 @@ const Notification = require('../models/Notification');
 const User = require('../models/User'); // ✅ NEW — ⚠️ შეამოწმე path, თუ სხვაგვარადაა
 const { uploadManyToCloudinary } = require('../utils/uploadToCloudinary');
 const { getPricingConfig, resolveParcelPrice, calcParcelRecommendation } = require('../utils/pricing');
+const {
+  isParcelExpired,
+  isValidShipTime,
+  DEFAULT_SHIP_TIME
+} = require('../utils/parcelExpiry');
+const { checkParcelNow } = require('../jobs/expireParcels');
+const { checkTripNow } = require('../jobs/tripReminders');
 
 // 📸 ერთ ეტაპზე (აღება/ჩაბარება) ერთ მხარეს მაქსიმუმ რამდენი ფოტო შეუძლია
 const MAX_HANDOVER_PHOTOS_PER_STAGE = 3;
@@ -19,6 +26,12 @@ const PARCEL_SIZES = ['small', 'medium', 'large', 'xlarge'];
 // ✏️ "დღეს" თბილისის დროით (UTC+4) YYYY-MM-DD ფორმატში (Render UTC-ზე მუშაობს)
 function tbilisiTodayStr() {
   return new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+// ⏰ დღევანდელი დღის დასაწყისი თბილისის დროით (Date ობიექტად)
+// ტრიპი "ვადაგასულია", თუ მისი departureDate ამაზე ადრეა
+function tbilisiStartOfToday() {
+  return new Date(`${tbilisiTodayStr()}T00:00:00+04:00`);
 }
 
 async function notifyUser(req, userId, payload) {
@@ -168,7 +181,11 @@ exports.getRecentRequests = async (req, res) => {
 exports.getRecentTrips = async (req, res) => {
   try {
     // ✅ მხოლოდ ღია მგზავრობები — დასრულებული/გაუქმებული აღარ ჩანს
-    const trips = await DriverTrip.find({ status: { $in: OPEN_TRIP_STATUSES } })
+    // ⏰ ვადაგასული ტრიპი cron-მდეც არ ჩანს (თბილისის დროით დღევანდელი დღის დასაწყისიდან)
+    const trips = await DriverTrip.find({
+      status: { $in: OPEN_TRIP_STATUSES },
+      departureDate: { $gte: tbilisiStartOfToday() }
+    })
       .populate('driverId', 'firstName lastName email')
       .populate('acceptedShippings')
       .select('_id driverId from to departureDate availableSpace pricePerKg status acceptedShippings createdAt images')
@@ -252,6 +269,20 @@ exports.createParcelRequest = async (req, res) => {
       }
     }
 
+    // ⏰ საათი: თუ არ გადმოეცა — ნაგულისხმევი
+    const finalShipTime = body.shipTime ? String(body.shipTime) : DEFAULT_SHIP_TIME;
+
+    if (!isValidShipTime(finalShipTime)) {
+      return res.status(400).json({
+        success: false,
+        message: 'გაგზავნის საათი ვალიდური არ არის'
+      });
+    }
+
+    // ⚠️ განზრახ არ ვუშვებთ შეცდომას, თუ დრო უკვე გასულია —
+    // განცხადება ინახება და მომხმარებელი მაინც იღებს შეტყობინებას
+    // (ქვემოთ checkParcelNow), შემდეგ კი 15 წუთი აქვს შესაცვლელად.
+
     // ---------- ზომა (არასავალდებულო) ----------
     let size;
     if (body.size !== undefined && body.size !== null && String(body.size).trim() !== '') {
@@ -286,13 +317,6 @@ exports.createParcelRequest = async (req, res) => {
         message: 'თარიღი ვალიდური არ არის'
       });
     }
-    if (parsedDate.toISOString().slice(0, 10) < tbilisiTodayStr()) {
-      return res.status(400).json({
-        success: false,
-        message: 'თარიღი უნდა იყოს დღეს ან მის შემდეგ'
-      });
-    }
-
     // ---------- 💰 ფასი: რეკომენდაციას და priceMode-ს სერვერი ადგენს ----------
     const config = await getPricingConfig();
     const priceResult = resolveParcelPrice(config, {
@@ -330,6 +354,7 @@ exports.createParcelRequest = async (req, res) => {
       from,
       to,
       shipDate: parsedDate,
+      shipTime: finalShipTime,
       description,
       weight,
       value,
@@ -344,6 +369,10 @@ exports.createParcelRequest = async (req, res) => {
     });
 
     await parcel.save();
+
+    // ⏳ მყისიერი შემოწმება: თუ ვადამდე ≤ 2 საათია ან ვადა უკვე გასულია,
+    // შეტყობინება მაშინვე მიდის (5 წუთს/1 წუთს აღარ ელოდება)
+    checkParcelNow(parcel._id);
 
     res.status(201).json({
       success: true,
@@ -382,7 +411,7 @@ exports.getUserRequests = async (req, res) => {
     // "გაგზავნილი ნივთების" ისტორიაში (my-sent-completed) გადადის
     // ✏️ რედაქტირებისთვის საჭირო ველებიც ბრუნდება (ფასი და ზომაც)
     const requests = await Parcel.find({ senderId: userId, status: { $ne: 'delivered' } })
-      .select('_id from to weight value status createdAt images shipDate description senderPhone recipientPhone notes size offeredPrice priceMode recommendedPrice')
+      .select('_id from to weight value status createdAt images shipDate shipTime description senderPhone recipientPhone notes size offeredPrice priceMode recommendedPrice')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -589,6 +618,26 @@ exports.updateParcelRequest = async (req, res) => {
       }
     }
 
+    // ⏰ საათი
+    let effectiveTime = parcel.shipTime || DEFAULT_SHIP_TIME;
+    let timeChanged = false;
+
+    if (body.shipTime !== undefined) {
+      if (!isValidShipTime(body.shipTime)) {
+        return res.status(400).json({
+          success: false,
+          message: 'გაგზავნის საათი ვალიდური არ არის'
+        });
+      }
+      timeChanged = String(body.shipTime) !== effectiveTime;
+      effectiveTime = String(body.shipTime);
+      updates.shipTime = effectiveTime;
+    }
+
+    // 📅 თარიღი
+    let effectiveDate = parcel.shipDate;
+    let dateChanged = false;
+
     if (body.shipDate !== undefined) {
       const newDate = new Date(body.shipDate);
       if (isNaN(newDate.getTime())) {
@@ -600,15 +649,34 @@ exports.updateParcelRequest = async (req, res) => {
 
       const newStr = newDate.toISOString().slice(0, 10);
       const oldStr = parcel.shipDate ? new Date(parcel.shipDate).toISOString().slice(0, 10) : '';
+      dateChanged = newStr !== oldStr;
 
       // წარსული თარიღი დაშვებულია მხოლოდ თუ თარიღი არ შეუცვლია
-      if (newStr !== oldStr && newStr < tbilisiTodayStr()) {
+      if (dateChanged && newStr < tbilisiTodayStr()) {
         return res.status(400).json({
           success: false,
           message: 'გაგზავნის თარიღი არ შეიძლება იყოს წარსულში'
         });
       }
+
+      effectiveDate = newDate;
       updates.shipDate = newDate;
+    }
+
+    // ⏳ საბოლოო თარიღი+საათი არ უნდა იყოს გასული
+    // (თორემ განცხადება მაინც წაიშლებოდა — ამიტომ მომხმარებელი ახალ დროს ირჩევს)
+    if (isParcelExpired(effectiveDate, effectiveTime)) {
+      return res.status(400).json({
+        success: false,
+        code: 'SHIP_DATE_EXPIRED',
+        message: 'გაგზავნის დრო უკვე გავიდა — აირჩიეთ მომდევნო დრო'
+      });
+    }
+
+    // 🔄 თარიღი ან საათი შეიცვალა → გაფრთხილებების ციკლი თავიდან იწყება
+    if (dateChanged || timeChanged) {
+      updates.expiryWarnedAt = null;
+      updates.expiredNoticeAt = null;
     }
 
     if (body.senderPhone !== undefined) {
@@ -702,7 +770,7 @@ exports.updateParcelRequest = async (req, res) => {
     }
 
     // ატომური განახლება: თუ ამასობაში მძღოლი დათანხმდა (status შეიცვალა),
-    // განახლება არ მოხდება
+    // ან cron-მა განცხადება წაშალა, განახლება არ მოხდება
     const updated = await Parcel.findOneAndUpdate(
       {
         _id: requestId,
@@ -718,6 +786,11 @@ exports.updateParcelRequest = async (req, res) => {
         success: false,
         message: 'განცხადების რედაქტირება შეუძლებელია — მისი სტატუსი შეიცვალა'
       });
+    }
+
+    // ⏳ ახალი დრო თუ ვადამდე ≤ 2 საათშია, გაფრთხილება მაშინვე მოვა
+    if (dateChanged || timeChanged) {
+      checkParcelNow(updated._id);
     }
 
     res.json({
@@ -774,7 +847,12 @@ exports.republishRequest = async (req, res) => {
     parcel.acceptedTrip = null;
     parcel.acceptedAt = null;
     parcel.createdAt = new Date();
+    parcel.expiryWarnedAt = null;
+    parcel.expiredNoticeAt = null;
     await parcel.save();
+
+    // ⏳ თუ თარიღი უკვე გასულია/ახლოვდება — შეტყობინება მაშინვე მოვა
+    checkParcelNow(parcel._id);
 
     res.json({
       success: true,
@@ -874,6 +952,7 @@ exports.createTrip = async (req, res) => {
       from,
       to,
       departureDate,
+      departureTime, // ✅ NEW
       availableSpace,
       pricePerKg,
       personalNumber,
@@ -888,6 +967,14 @@ exports.createTrip = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'მარშრუტი ვალიდი არ არის'
+      });
+    }
+
+    // ✅ NEW: გასვლის საათი (არასავალდებულო, თუ გადმოეცა — უნდა იყოს "HH:MM")
+    if (departureTime && !isValidShipTime(departureTime)) {
+      return res.status(400).json({
+        success: false,
+        message: 'გასვლის საათი ვალიდური არ არის'
       });
     }
 
@@ -928,6 +1015,7 @@ exports.createTrip = async (req, res) => {
       from,
       to,
       departureDate: new Date(departureDate),
+      departureTime: departureTime ? String(departureTime) : '', // ✅ NEW
       availableSpace,
       pricePerKg: priceMissing ? null : Number(pricePerKg),
       personalNumber,
@@ -943,6 +1031,9 @@ exports.createTrip = async (req, res) => {
 
     await trip.save();
 
+    // 🔔 ✅ NEW: თუ გასვლამდე ≤ 1 საათია, შეხსენება მაშინვე მოვა
+    checkTripNow(trip._id);
+
     res.status(201).json({
       success: true,
       tripId: trip._id,
@@ -957,6 +1048,7 @@ exports.createTrip = async (req, res) => {
     });
   }
 };
+
 
 // ============================================
 // DRIVER - ჩემი მგზავრობები (Authenticated)
@@ -1066,6 +1158,18 @@ exports.getTripDetailsPublic = async (req, res) => {
       });
     }
 
+    // ⏰ ვადაგასული ღია ტრიპი საჯაროდ აღარ ჩანს
+    // (მიღებული ნივთის მქონე ან დასრულებულ ტრიპს არ ვეხებით)
+    const isOpen = OPEN_TRIP_STATUSES.includes(trip.status);
+    const isExpired = trip.departureDate && new Date(trip.departureDate) < tbilisiStartOfToday();
+
+    if (isOpen && isExpired && !(trip.acceptedShippings || []).length) {
+      return res.status(404).json({
+        success: false,
+        message: 'მგზავრობა ვერ მოიძებნა'
+      });
+    }
+
     const data = {
       ...trip,
       driverName: trip.driverId
@@ -1123,9 +1227,33 @@ exports.updateTrip = async (req, res) => {
     delete updates._id;
     delete updates.acceptedShippings;
     delete updates.createdAt;
+    delete updates.reminderSentFor; // კლიენტმა არ უნდა შეცვალოს
+    delete updates.expiredNoticeAt;
+
+    // ✅ NEW: გასვლის საათის ვალიდაცია
+    if (updates.departureTime && !isValidShipTime(updates.departureTime)) {
+      return res.status(400).json({
+        success: false,
+        message: 'გასვლის საათი ვალიდური არ არის'
+      });
+    }
+
+    const dateChanged = updates.departureDate !== undefined &&
+      new Date(updates.departureDate).getTime() !== new Date(trip.departureDate).getTime();
+    const timeChanged = updates.departureTime !== undefined &&
+      String(updates.departureTime) !== String(trip.departureTime || '');
+
+    if (dateChanged || timeChanged) {
+      trip.expiredNoticeAt = null;
+      trip.reminderSentFor = null;
+    }
 
     Object.assign(trip, updates);
     await trip.save();
+
+    // 🔔 ✅ NEW: თარიღი/საათი შეიცვალა → შეხსენება თავიდან გამოითვლება
+    // (reminderSentFor ინახავს კონკრეტულ გასვლის დროს, ამიტომ ახალ დროზე ისევ გაიგზავნება)
+    checkTripNow(trip._id);
 
     res.json({
       success: true,
@@ -2104,14 +2232,14 @@ exports.confirmPickupCompleteBySender = async (req, res) => {
       });
     }
 
-    // 📸 გამგზავნმა ჩაბარების ფოტო ჯერ უნდა ატვირთოს
-    const senderHasDeliveryPhoto = (offer.handoverPhotos || []).some(
-      p => p.stage === 'delivery' && p.by === 'sender'
+    // 📸 ჩაბარება მხოლოდ მძღოლის ფოტოთი დასტურდება
+    const driverHasDeliveryPhoto = (offer.handoverPhotos || []).some(
+      p => p.stage === 'delivery' && p.by === 'driver'
     );
-    if (!senderHasDeliveryPhoto) {
+    if (!driverHasDeliveryPhoto) {
       return res.status(400).json({
         success: false,
-        message: 'ჯერ ატვირთე ჩაბარების ფოტო'
+        message: 'მძღოლს ჯერ არ აუტვირთავს ჩაბარების ფოტო'
       });
     }
 
@@ -2199,6 +2327,13 @@ exports.uploadHandoverPhotos = async (req, res) => {
       return res.status(403).json({
         success: false,
         message: 'თქვენ არ გაქვთ ამ შეთავაზებაზე ფოტოს დამატების უფლება'
+      });
+    }
+
+    if (stage === 'delivery' && by !== 'driver') {
+      return res.status(403).json({
+        success: false,
+        message: 'ჩაბარების ფოტოს ატვირთვა მხოლოდ მძღოლს შეუძლია'
       });
     }
 
@@ -2389,6 +2524,15 @@ exports.sendTripPickupRequest = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'ეს მგზავრობა აღარ არის აქტიური'
+      });
+    }
+
+    // ⏰ ვადაგასულ მგზავრობაზე მოთხოვნა აღარ იგზავნება
+    if (trip.departureDate && trip.departureDate < tbilisiStartOfToday()) {
+      return res.status(400).json({
+        success: false,
+        code: 'TRIP_EXPIRED',
+        message: 'ამ მგზავრობის ვადა გასულია'
       });
     }
 

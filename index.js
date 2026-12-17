@@ -10,6 +10,9 @@ const rateLimit = require('express-rate-limit');
 
 const { verifyToken } = require('./utils/jwt.utils');
 const connectDB = require('./config/db');
+const { startExpireTripsJob } = require('./jobs/expireTrips'); // 🧹 ვადაგასული ტრიპები
+const { startExpireParcelsJob } = require('./jobs/expireParcels'); // ⏳ ვადაგასული განცხადებები
+const { startTripRemindersJob } = require('./jobs/tripReminders'); // 🔔 მგზავრობის შეხსენება (✅ NEW)
 
 // Routes
 const authRoutes = require('./routes/auth.routes');
@@ -81,18 +84,9 @@ app.use(
 
     credentials: true,
 
-    methods: [
-      'GET',
-      'POST',
-      'PUT',
-      'DELETE',
-      'OPTIONS'
-    ],
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
 
-    allowedHeaders: [
-      'Content-Type',
-      'Authorization'
-    ]
+    allowedHeaders: ['Content-Type', 'Authorization']
   })
 );
 
@@ -180,25 +174,11 @@ const io = new Server(server, {
   cors: {
     origin: allowedOrigins,
     credentials: true,
-
-    methods: [
-      'GET',
-      'POST',
-      'PUT',
-      'DELETE',
-      'OPTIONS'
-    ],
-
-    allowedHeaders: [
-      'Content-Type',
-      'Authorization'
-    ]
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization']
   },
 
-  transports: [
-    'websocket',
-    'polling'
-  ],
+  transports: ['websocket', 'polling'],
 
   pingTimeout: 60000,
   pingInterval: 25000
@@ -217,10 +197,7 @@ function normalizeId(id) {
     return '';
   }
 
-  if (
-    typeof id === 'object' &&
-    id._id
-  ) {
+  if (typeof id === 'object' && id._id) {
     return String(id._id);
   }
 
@@ -232,17 +209,11 @@ function userRoomKey(userId) {
 }
 
 function isValidObjectId(id) {
-  return (
-    !!id &&
-    mongoose.Types.ObjectId.isValid(
-      String(id)
-    )
-  );
+  return !!id && mongoose.Types.ObjectId.isValid(String(id));
 }
 
 function isUserOnline(userId) {
   const id = normalizeId(userId);
-
   const sockets = onlineUsers.get(id);
 
   return !!sockets && sockets.size > 0;
@@ -256,14 +227,10 @@ function addOnlineUser(userId, socketId) {
   }
 
   if (!onlineUsers.has(id)) {
-    onlineUsers.set(
-      id,
-      new Set()
-    );
+    onlineUsers.set(id, new Set());
   }
 
   const sockets = onlineUsers.get(id);
-
   const wasOffline = sockets.size === 0;
 
   sockets.add(socketId);
@@ -273,7 +240,6 @@ function addOnlineUser(userId, socketId) {
 
 function removeOnlineUser(userId, socketId) {
   const id = normalizeId(userId);
-
   const sockets = onlineUsers.get(id);
 
   if (!sockets) {
@@ -284,7 +250,6 @@ function removeOnlineUser(userId, socketId) {
 
   if (sockets.size === 0) {
     onlineUsers.delete(id);
-
     return true;
   }
 
@@ -299,135 +264,71 @@ async function normalizeMessage(data, socket) {
   // senderId-ს frontend-ს არ ვენდობით.
   // sender ყოველთვის authenticated socket.userId არის.
 
-  const senderId = normalizeId(
-    socket.userId
-  );
+  const senderId = normalizeId(socket.userId);
 
   if (!senderId) {
-    throw new Error(
-      'Authenticated user ID missing'
-    );
+    throw new Error('Authenticated user ID missing');
   }
 
   let recipientId = normalizeId(
-    data?.recipientId ||
-    data?.receiverId ||
-    data?.to
+    data?.recipientId || data?.receiverId || data?.to
   );
 
   // ==========================================================
   // FALLBACK RECIPIENT
   // ==========================================================
 
-  if (
-    !recipientId &&
-    data?.requestId
-  ) {
-    const previousMessage =
-      await Message.findOne({
-        requestId: String(data.requestId),
+  if (!recipientId && data?.requestId) {
+    const previousMessage = await Message.findOne({
+      requestId: String(data.requestId),
 
-        $or: [
-          {
-            senderId
-          },
-
-          {
-            recipientId: senderId
-          }
-        ]
-      })
-        .sort({
-          timestamp: -1
-        })
-        .lean();
+      $or: [{ senderId }, { recipientId: senderId }]
+    })
+      .sort({ timestamp: -1 })
+      .lean();
 
     if (previousMessage) {
-      const previousSender =
-        normalizeId(
-          previousMessage.senderId
-        );
+      const previousSender = normalizeId(previousMessage.senderId);
+      const previousRecipient = normalizeId(previousMessage.recipientId);
 
-      const previousRecipient =
-        normalizeId(
-          previousMessage.recipientId
-        );
-
-      if (
-        previousSender &&
-        previousSender !== senderId
-      ) {
-        recipientId =
-          previousSender;
-      } else if (
-        previousRecipient &&
-        previousRecipient !== senderId
-      ) {
-        recipientId =
-          previousRecipient;
+      if (previousSender && previousSender !== senderId) {
+        recipientId = previousSender;
+      } else if (previousRecipient && previousRecipient !== senderId) {
+        recipientId = previousRecipient;
       }
     }
   }
 
   if (!recipientId) {
-    throw new Error(
-      'recipientId აუცილებელია'
-    );
+    throw new Error('recipientId აუცილებელია');
   }
 
-  if (
-    senderId === recipientId
-  ) {
-    throw new Error(
-      'საკუთარ თავთან შეტყობინების გაგზავნა შეუძლებელია'
-    );
+  if (senderId === recipientId) {
+    throw new Error('საკუთარ თავთან შეტყობინების გაგზავნა შეუძლებელია');
   }
 
-  const messageText = String(
-    data?.message ||
-    data?.text ||
-    ''
-  ).trim();
+  const messageText = String(data?.message || data?.text || '').trim();
 
   if (!messageText) {
-    throw new Error(
-      'ცარიელი შეტყობინება'
-    );
+    throw new Error('ცარიელი შეტყობინება');
   }
 
   return {
-    requestId: String(
-      data.requestId
-    ),
+    requestId: String(data.requestId),
 
-    senderId:
-      isValidObjectId(senderId)
-        ? new mongoose.Types.ObjectId(
-            senderId
-          )
-        : senderId,
+    senderId: isValidObjectId(senderId)
+      ? new mongoose.Types.ObjectId(senderId)
+      : senderId,
 
-    senderName: String(
-      data.senderName ||
-      'მომხმარებელი'
-    ),
+    senderName: String(data.senderName || 'მომხმარებელი'),
 
-    recipientId:
-      isValidObjectId(recipientId)
-        ? new mongoose.Types.ObjectId(
-            recipientId
-          )
-        : recipientId,
+    recipientId: isValidObjectId(recipientId)
+      ? new mongoose.Types.ObjectId(recipientId)
+      : recipientId,
 
-    message:
-      messageText,
+    message: messageText,
 
-    timestamp:
-      data.timestamp
-        ? new Date(
-            data.timestamp
-          )
-        : new Date(),
+    timestamp: data.timestamp ? new Date(data.timestamp) : new Date(),
 
     isRead: false
   };
@@ -437,20 +338,9 @@ async function normalizeMessage(data, socket) {
 // FETCH CHAT HISTORY
 // ============================================================
 
-async function fetchPairHistory(
-  requestId,
-  currentUserId,
-  otherUserId
-) {
-  const currentId =
-    normalizeId(
-      currentUserId
-    );
-
-  const otherId =
-    normalizeId(
-      otherUserId
-    );
+async function fetchPairHistory(requestId, currentUserId, otherUserId) {
+  const currentId = normalizeId(currentUserId);
+  const otherId = normalizeId(otherUserId);
 
   if (!requestId || !currentId) {
     return [];
@@ -462,110 +352,59 @@ async function fetchPairHistory(
 
   if (otherId) {
     query.$or = [
-      {
-        senderId: currentId,
-        recipientId: otherId
-      },
-
-      {
-        senderId: otherId,
-        recipientId: currentId
-      }
+      { senderId: currentId, recipientId: otherId },
+      { senderId: otherId, recipientId: currentId }
     ];
   } else {
-    query.$or = [
-      {
-        senderId: currentId
-      },
-
-      {
-        recipientId: currentId
-      }
-    ];
+    query.$or = [{ senderId: currentId }, { recipientId: currentId }];
   }
 
-  const messages =
-    await Message.find(query)
-      .sort({
-        timestamp: 1
-      })
-      .lean();
+  const messages = await Message.find(query)
+    .sort({ timestamp: 1 })
+    .lean();
 
-  return messages.map(
-    message => ({
-      ...message,
+  return messages.map(message => ({
+    ...message,
 
-      _id: message._id
-        ? String(message._id)
-        : undefined,
+    _id: message._id ? String(message._id) : undefined,
 
-      senderId:
-        normalizeId(
-          message.senderId
-        ),
+    senderId: normalizeId(message.senderId),
 
-      recipientId:
-        message.recipientId
-          ? normalizeId(
-              message.recipientId
-            )
-          : undefined,
+    recipientId: message.recipientId
+      ? normalizeId(message.recipientId)
+      : undefined,
 
-      requestId: String(
-        message.requestId
-      ),
+    requestId: String(message.requestId),
 
-      timestamp:
-        message.timestamp ||
-        message.createdAt
-    })
-  );
+    timestamp: message.timestamp || message.createdAt
+  }));
 }
 
 // ============================================================
 // SEND HISTORY
 // ============================================================
 
-async function sendHistory(
-  socket,
-  requestId,
-  otherUserId
-) {
+async function sendHistory(socket, requestId, otherUserId) {
   if (!requestId) {
-    socket.emit(
-      'messages_history',
-      []
-    );
-
+    socket.emit('messages_history', []);
     return;
   }
 
   try {
-    const history =
-      await fetchPairHistory(
-        requestId,
-        socket.userId,
-        otherUserId
-      );
+    const history = await fetchPairHistory(
+      requestId,
+      socket.userId,
+      otherUserId
+    );
 
     console.log(
       `📥 History: user=${socket.userId}, request=${requestId}, other=${otherUserId}, count=${history.length}`
     );
 
-    socket.emit(
-      'messages_history',
-      history
-    );
+    socket.emit('messages_history', history);
   } catch (error) {
-    console.error(
-      '❌ sendHistory:',
-      error
-    );
-
-    socket.emit(
-      'messages_history',
-      []
-    );
+    console.error('❌ sendHistory:', error);
+    socket.emit('messages_history', []);
   }
 }
 
@@ -573,996 +412,501 @@ async function sendHistory(
 // SOCKET AUTH
 // ============================================================
 
-io.use(
-  (socket, next) => {
-    const token =
-      socket.handshake.auth?.token;
+io.use((socket, next) => {
+  const token = socket.handshake.auth?.token;
 
-    if (!token) {
-      return next(
-        new Error(
-          'Authentication error: token required'
-        )
-      );
-    }
-
-    try {
-      const decoded =
-        verifyToken(token);
-
-      if (!decoded?.userId) {
-        return next(
-          new Error(
-            'Authentication error: userId missing'
-          )
-        );
-      }
-
-      socket.userId =
-        normalizeId(
-          decoded.userId
-        );
-
-      socket.userEmail =
-        decoded.email || '';
-
-      console.log(
-        `🔐 Socket authenticated: ${socket.userId}`
-      );
-
-      next();
-    } catch (error) {
-      console.error(
-        '❌ Socket auth:',
-        error.message
-      );
-
-      next(
-        new Error(
-          'Authentication error: invalid or expired token'
-        )
-      );
-    }
+  if (!token) {
+    return next(new Error('Authentication error: token required'));
   }
-);
+
+  try {
+    const decoded = verifyToken(token);
+
+    if (!decoded?.userId) {
+      return next(new Error('Authentication error: userId missing'));
+    }
+
+    socket.userId = normalizeId(decoded.userId);
+    socket.userEmail = decoded.email || '';
+
+    console.log(`🔐 Socket authenticated: ${socket.userId}`);
+
+    next();
+  } catch (error) {
+    console.error('❌ Socket auth:', error.message);
+
+    next(new Error('Authentication error: invalid or expired token'));
+  }
+});
 
 // ============================================================
 // CONNECTION
 // ============================================================
 
-io.on(
-  'connection',
-  socket => {
-    const userId =
-      normalizeId(
-        socket.userId
-      );
+io.on('connection', socket => {
+  const userId = normalizeId(socket.userId);
 
-    if (!userId) {
-      socket.disconnect(true);
+  if (!userId) {
+    socket.disconnect(true);
+    return;
+  }
+
+  console.log(`🟢 Socket connected: user=${userId}, socket=${socket.id}`);
+
+  // ========================================================
+  // ONLINE
+  // ========================================================
+
+  const becameOnline = addOnlineUser(userId, socket.id);
+
+  socket.join(userRoomKey(userId));
+
+  if (becameOnline) {
+    io.emit('user_status', { userId, isOnline: true });
+  }
+
+  // ========================================================
+  // ONLINE STATUS
+  // ========================================================
+
+  socket.on('get_online_status', (userIds, callback) => {
+    if (typeof callback !== 'function') {
       return;
     }
 
-    console.log(
-      `🟢 Socket connected: user=${userId}, socket=${socket.id}`
-    );
-
-    // ========================================================
-    // ONLINE
-    // ========================================================
-
-    const becameOnline =
-      addOnlineUser(
-        userId,
-        socket.id
-      );
-
-    socket.join(
-      userRoomKey(userId)
-    );
-
-    if (becameOnline) {
-      io.emit(
-        'user_status',
-        {
-          userId,
-          isOnline: true
-        }
-      );
+    if (!Array.isArray(userIds)) {
+      callback([]);
+      return;
     }
 
-    // ========================================================
-    // ONLINE STATUS
-    // ========================================================
+    const onlineIds = userIds
+      .map(id => normalizeId(id))
+      .filter(id => id && isUserOnline(id));
 
-    socket.on(
-      'get_online_status',
-      (
-        userIds,
-        callback
-      ) => {
-        if (
-          typeof callback !==
-          'function'
-        ) {
-          return;
-        }
+    callback(onlineIds);
+  });
 
-        if (
-          !Array.isArray(userIds)
-        ) {
-          callback([]);
-          return;
-        }
+  // ========================================================
+  // JOIN CHAT
+  // ========================================================
 
-        const onlineIds =
-          userIds
-            .map(
-              id =>
-                normalizeId(id)
-            )
-            .filter(
-              id =>
-                id &&
-                isUserOnline(id)
-            );
+  socket.on('join_room', async payload => {
+    try {
+      const requestId = String(payload?.requestId || '');
+      const otherUserId = normalizeId(payload?.otherUserId);
 
-        callback(
-          onlineIds
-        );
+      if (!requestId) {
+        return;
       }
-    );
 
-    // ========================================================
-    // JOIN CHAT
-    // ========================================================
+      const roomName = `chat:${requestId}:${[userId, otherUserId]
+        .filter(Boolean)
+        .sort()
+        .join(':')}`;
 
-    socket.on(
-      'join_room',
-      async payload => {
-        try {
-          const requestId =
-            String(
-              payload?.requestId ||
-              ''
-            );
+      await socket.join(roomName);
 
-          const otherUserId =
-            normalizeId(
-              payload?.otherUserId
-            );
+      socket.activeChat = { requestId, otherUserId, roomName };
 
-          if (!requestId) {
-            return;
-          }
+      console.log(`🚪 Joined: ${roomName}`);
 
-          const roomName =
-            `chat:${requestId}:${[
-              userId,
-              otherUserId
-            ]
-              .filter(Boolean)
-              .sort()
-              .join(':')}`;
+      await sendHistory(socket, requestId, otherUserId);
+    } catch (error) {
+      console.error('❌ join_room:', error);
+    }
+  });
 
-          await socket.join(
-            roomName
-          );
+  // ========================================================
+  // LOAD MESSAGES
+  // ========================================================
 
-          socket.activeChat = {
-            requestId,
-            otherUserId,
-            roomName
-          };
+  socket.on('load_messages', async payload => {
+    try {
+      const requestId = String(payload?.requestId || '');
+      const otherUserId = normalizeId(payload?.otherUserId);
 
-          console.log(
-            `🚪 Joined: ${roomName}`
-          );
+      await sendHistory(socket, requestId, otherUserId);
+    } catch (error) {
+      console.error('❌ load_messages:', error);
+      socket.emit('messages_history', []);
+    }
+  });
 
-          await sendHistory(
-            socket,
-            requestId,
-            otherUserId
-          );
-        } catch (error) {
-          console.error(
-            '❌ join_room:',
-            error
-          );
-        }
+  // ========================================================
+  // SEND MESSAGE
+  // ========================================================
+
+  socket.on('send_message', async (data, callback) => {
+    const ack = typeof callback === 'function' ? callback : () => {};
+
+    try {
+      // --------------------------------------------------
+      // VALIDATION
+      // --------------------------------------------------
+
+      if (!data?.requestId) {
+        return ack({ success: false, error: 'requestId აუცილებელია' });
       }
-    );
 
-    // ========================================================
-    // LOAD MESSAGES
-    // ========================================================
-
-    socket.on(
-      'load_messages',
-      async payload => {
-        try {
-          const requestId =
-            String(
-              payload?.requestId ||
-              ''
-            );
-
-          const otherUserId =
-            normalizeId(
-              payload?.otherUserId
-            );
-
-          await sendHistory(
-            socket,
-            requestId,
-            otherUserId
-          );
-        } catch (error) {
-          console.error(
-            '❌ load_messages:',
-            error
-          );
-
-          socket.emit(
-            'messages_history',
-            []
-          );
-        }
+      if (!data?.message || !String(data.message).trim()) {
+        return ack({
+          success: false,
+          error: 'ცარიელი შეტყობინების გაგზავნა შეუძლებელია'
+        });
       }
-    );
 
-    // ========================================================
-    // SEND MESSAGE
-    // ========================================================
+      // --------------------------------------------------
+      // NORMALIZE
+      // --------------------------------------------------
 
-    socket.on(
-      'send_message',
-      async (
-        data,
-        callback
-      ) => {
-        const ack =
-          typeof callback ===
-          'function'
-            ? callback
-            : () => {};
+      const normalized = await normalizeMessage(data, socket);
 
-        try {
-          // --------------------------------------------------
-          // VALIDATION
-          // --------------------------------------------------
+      const senderId = normalizeId(normalized.senderId);
+      const recipientId = normalizeId(normalized.recipientId);
 
-          if (
-            !data?.requestId
-          ) {
-            return ack({
-              success: false,
-              error:
-                'requestId აუცილებელია'
-            });
-          }
-
-          if (
-            !data?.message ||
-            !String(
-              data.message
-            ).trim()
-          ) {
-            return ack({
-              success: false,
-              error:
-                'ცარიელი შეტყობინების გაგზავნა შეუძლებელია'
-            });
-          }
-
-          // --------------------------------------------------
-          // NORMALIZE
-          // --------------------------------------------------
-
-          const normalized =
-            await normalizeMessage(
-              data,
-              socket
-            );
-
-          const senderId =
-            normalizeId(
-              normalized.senderId
-            );
-
-          const recipientId =
-            normalizeId(
-              normalized.recipientId
-            );
-
-          if (!senderId) {
-            return ack({
-              success: false,
-              error:
-                'senderId ვერ განისაზღვრა'
-            });
-          }
-
-          if (!recipientId) {
-            return ack({
-              success: false,
-              error:
-                'recipientId აუცილებელია'
-            });
-          }
-
-          if (
-            senderId ===
-            recipientId
-          ) {
-            return ack({
-              success: false,
-              error:
-                'საკუთარ თავთან შეტყობინების გაგზავნა შეუძლებელია'
-            });
-          }
-
-          // --------------------------------------------------
-          // SAVE
-          // --------------------------------------------------
-
-          const saved =
-            await Message.create(
-              normalized
-            );
-
-          const message =
-            saved.toObject();
-
-          // --------------------------------------------------
-          // RESPONSE MESSAGE
-          // --------------------------------------------------
-
-          const responseMessage = {
-            ...message,
-
-            _id: String(
-              message._id
-            ),
-
-            senderId:
-              normalizeId(
-                message.senderId
-              ),
-
-            recipientId:
-              normalizeId(
-                message.recipientId
-              ),
-
-            requestId: String(
-              message.requestId
-            ),
-
-            timestamp:
-              message.timestamp,
-
-            clientId:
-              data.clientId
-                ? String(
-                    data.clientId
-                  )
-                : undefined,
-
-            status: 'sent'
-          };
-
-          console.log(
-            `💾 Message saved: ${responseMessage._id}`
-          );
-
-          // --------------------------------------------------
-          // ACK SENDER
-          // --------------------------------------------------
-
-          ack({
-            success: true,
-            message:
-              responseMessage
-          });
-
-          // --------------------------------------------------
-          // SENDER OTHER DEVICES
-          // --------------------------------------------------
-
-          socket
-            .to(
-              userRoomKey(
-                senderId
-              )
-            )
-            .emit(
-              'message',
-              responseMessage
-            );
-
-          // --------------------------------------------------
-          // RECIPIENT
-          // --------------------------------------------------
-
-          io
-            .to(
-              userRoomKey(
-                recipientId
-              )
-            )
-            .emit(
-              'message',
-              responseMessage
-            );
-
-          // --------------------------------------------------
-          // NOTIFICATION
-          // --------------------------------------------------
-          // ⚠️ განზრახ არ ინახება Notification collection-ში —
-          // 'message' ტიპის შეტყობინებები ცალკე, ჩატის სისტემით
-          // იმართება (იხ. models/Notification.js-ის კომენტარი).
-          // ამიტომ ეს toast მხოლოდ იმ შემთხვევაშია საჭირო, თუ
-          // მიმღები ამ წამს online არის.
-
-          if (
-            isUserOnline(
-              recipientId
-            )
-          ) {
-            io
-              .to(
-                userRoomKey(
-                  recipientId
-                )
-              )
-              .emit(
-                'notification',
-                {
-                  type:
-                    'message',
-
-                  title:
-                    'ახალი შეტყობინება',
-
-                  body:
-                    responseMessage.message,
-
-                  requestId:
-                    responseMessage.requestId,
-
-                  data:
-                    responseMessage
-                }
-              );
-          }
-        } catch (error) {
-          console.error(
-            '❌ send_message ERROR:',
-            error
-          );
-
-          ack({
-            success: false,
-            error:
-              error.message ||
-              'შეტყობინების გაგზავნა ვერ მოხერხდა'
-          });
-
-          socket.emit(
-            'message_error',
-            {
-              message:
-                error.message ||
-                'შეტყობინების გაგზავნა ვერ მოხერხდა'
-            }
-          );
-        }
+      if (!senderId) {
+        return ack({ success: false, error: 'senderId ვერ განისაზღვრა' });
       }
-    );
 
-    // ========================================================
-    // TYPING
-    // ========================================================
-
-    socket.on(
-      'typing',
-      payload => {
-        const requestId =
-          String(
-            payload?.requestId ||
-            ''
-          );
-
-        const recipientId =
-          normalizeId(
-            payload?.recipientId
-          );
-
-        if (
-          !requestId ||
-          !recipientId
-        ) {
-          return;
-        }
-
-        io
-          .to(
-            userRoomKey(
-              recipientId
-            )
-          )
-          .emit(
-            'typing_indicator',
-            {
-              requestId,
-
-              senderId:
-                userId,
-
-              isTyping:
-                true
-            }
-          );
+      if (!recipientId) {
+        return ack({ success: false, error: 'recipientId აუცილებელია' });
       }
-    );
 
-    // ========================================================
-    // STOP TYPING
-    // ========================================================
-
-    socket.on(
-      'stop_typing',
-      payload => {
-        const requestId =
-          String(
-            payload?.requestId ||
-            ''
-          );
-
-        const recipientId =
-          normalizeId(
-            payload?.recipientId
-          );
-
-        if (
-          !requestId ||
-          !recipientId
-        ) {
-          return;
-        }
-
-        io
-          .to(
-            userRoomKey(
-              recipientId
-            )
-          )
-          .emit(
-            'typing_indicator',
-            {
-              requestId,
-
-              senderId:
-                userId,
-
-              isTyping:
-                false
-            }
-          );
+      if (senderId === recipientId) {
+        return ack({
+          success: false,
+          error: 'საკუთარ თავთან შეტყობინების გაგზავნა შეუძლებელია'
+        });
       }
-    );
 
-    // ========================================================
-    // MARK AS READ
-    // ========================================================
+      // --------------------------------------------------
+      // SAVE
+      // --------------------------------------------------
 
-    socket.on(
-      'mark_as_read',
-      async payload => {
-        const messageId =
-          normalizeId(
-            payload?.messageId
-          );
+      const saved = await Message.create(normalized);
+      const message = saved.toObject();
 
-        if (!messageId) {
-          return;
-        }
+      // --------------------------------------------------
+      // RESPONSE MESSAGE
+      // --------------------------------------------------
 
-        try {
-          const message =
-            await Message.findByIdAndUpdate(
-              messageId,
+      const responseMessage = {
+        ...message,
 
-              {
-                isRead: true
-              },
+        _id: String(message._id),
 
-              {
-                new: true
-              }
-            );
+        senderId: normalizeId(message.senderId),
 
-          if (!message) {
-            return;
-          }
+        recipientId: normalizeId(message.recipientId),
 
-          const senderId =
-            normalizeId(
-              message.senderId
-            );
+        requestId: String(message.requestId),
 
-          const recipientId =
-            normalizeId(
-              message.recipientId
-            );
+        timestamp: message.timestamp,
 
-          if (senderId) {
-            io
-              .to(
-                userRoomKey(
-                  senderId
-                )
-              )
-              .emit(
-                'message_read',
-                messageId
-              );
-          }
+        clientId: data.clientId ? String(data.clientId) : undefined,
 
-          if (recipientId) {
-            io
-              .to(
-                userRoomKey(
-                  recipientId
-                )
-              )
-              .emit(
-                'message_read',
-                messageId
-              );
-          }
-        } catch (error) {
-          console.error(
-            '❌ mark_as_read:',
-            error
-          );
-        }
+        status: 'sent'
+      };
+
+      console.log(`💾 Message saved: ${responseMessage._id}`);
+
+      // --------------------------------------------------
+      // ACK SENDER
+      // --------------------------------------------------
+
+      ack({ success: true, message: responseMessage });
+
+      // --------------------------------------------------
+      // SENDER OTHER DEVICES
+      // --------------------------------------------------
+
+      socket.to(userRoomKey(senderId)).emit('message', responseMessage);
+
+      // --------------------------------------------------
+      // RECIPIENT
+      // --------------------------------------------------
+
+      io.to(userRoomKey(recipientId)).emit('message', responseMessage);
+
+      // --------------------------------------------------
+      // NOTIFICATION
+      // --------------------------------------------------
+      // ⚠️ განზრახ არ ინახება Notification collection-ში —
+      // 'message' ტიპის შეტყობინებები ცალკე, ჩატის სისტემით
+      // იმართება (იხ. models/Notification.js-ის კომენტარი).
+      // ამიტომ ეს toast მხოლოდ იმ შემთხვევაშია საჭირო, თუ
+      // მიმღები ამ წამს online არის.
+
+      if (isUserOnline(recipientId)) {
+        io.to(userRoomKey(recipientId)).emit('notification', {
+          type: 'message',
+          title: 'ახალი შეტყობინება',
+          body: responseMessage.message,
+          requestId: responseMessage.requestId,
+          data: responseMessage
+        });
       }
-    );
+    } catch (error) {
+      console.error('❌ send_message ERROR:', error);
 
-    // ========================================================
-    // DELETE MESSAGE
-    // ========================================================
+      ack({
+        success: false,
+        error: error.message || 'შეტყობინების გაგზავნა ვერ მოხერხდა'
+      });
 
-    socket.on(
-      'delete_message',
-      async (
-        payload,
-        callback
-      ) => {
-        const ack =
-          typeof callback ===
-          'function'
-            ? callback
-            : () => {};
+      socket.emit('message_error', {
+        message: error.message || 'შეტყობინების გაგზავნა ვერ მოხერხდა'
+      });
+    }
+  });
 
-        const messageId =
-          normalizeId(
-            payload?.messageId
-          );
+  // ========================================================
+  // TYPING
+  // ========================================================
 
-        if (!messageId) {
-          return ack({
-            success: false,
-            error:
-              'messageId აუცილებელია'
-          });
-        }
+  socket.on('typing', payload => {
+    const requestId = String(payload?.requestId || '');
+    const recipientId = normalizeId(payload?.recipientId);
 
-        try {
-          const message =
-            await Message.findById(
-              messageId
-            );
+    if (!requestId || !recipientId) {
+      return;
+    }
 
-          if (!message) {
-            return ack({
-              success: false,
-              error:
-                'შეტყობინება ვერ მოიძებნა'
-            });
-          }
+    io.to(userRoomKey(recipientId)).emit('typing_indicator', {
+      requestId,
+      senderId: userId,
+      isTyping: true
+    });
+  });
 
-          const senderId =
-            normalizeId(
-              message.senderId
-            );
+  // ========================================================
+  // STOP TYPING
+  // ========================================================
 
-          // --------------------------------------------------
-          // SECURITY
-          // --------------------------------------------------
+  socket.on('stop_typing', payload => {
+    const requestId = String(payload?.requestId || '');
+    const recipientId = normalizeId(payload?.recipientId);
 
-          if (
-            senderId !==
-            userId
-          ) {
-            return ack({
-              success: false,
-              error:
-                'შეგიძლიათ მხოლოდ თქვენი შეტყობინებების წაშლა'
-            });
-          }
+    if (!requestId || !recipientId) {
+      return;
+    }
 
-          const recipientId =
-            normalizeId(
-              message.recipientId
-            );
+    io.to(userRoomKey(recipientId)).emit('typing_indicator', {
+      requestId,
+      senderId: userId,
+      isTyping: false
+    });
+  });
 
-          const requestId =
-            String(
-              message.requestId
-            );
+  // ========================================================
+  // MARK AS READ
+  // ========================================================
 
-          await Message.findByIdAndDelete(
-            messageId
-          );
+  socket.on('mark_as_read', async payload => {
+    const messageId = normalizeId(payload?.messageId);
 
-          const deletedPayload = {
-            messageId,
-            requestId,
-            senderId,
-            recipientId
-          };
+    if (!messageId) {
+      return;
+    }
 
-          // --------------------------------------------------
-          // SENDER
-          // --------------------------------------------------
+    try {
+      const message = await Message.findByIdAndUpdate(
+        messageId,
+        { isRead: true },
+        { new: true }
+      );
 
-          if (senderId) {
-            io
-              .to(
-                userRoomKey(
-                  senderId
-                )
-              )
-              .emit(
-                'message_deleted',
-                deletedPayload
-              );
-          }
-
-          // --------------------------------------------------
-          // RECIPIENT
-          // --------------------------------------------------
-
-          if (recipientId) {
-            io
-              .to(
-                userRoomKey(
-                  recipientId
-                )
-              )
-              .emit(
-                'message_deleted',
-                deletedPayload
-              );
-          }
-
-          ack({
-            success: true
-          });
-        } catch (error) {
-          console.error(
-            '❌ delete_message:',
-            error
-          );
-
-          ack({
-            success: false,
-            error:
-              'შეტყობინების წაშლა ვერ მოხერხდა'
-          });
-        }
+      if (!message) {
+        return;
       }
-    );
 
-    // ========================================================
-    // SEND NOTIFICATION
-    // ========================================================
-    // ⚠️ ეს არის ის ადგილი, სადაც frontend-ის
-    // SocketNotificationService.sendNotification() მიდის
-    // (pickup_offer, trip_pickup_request და ა.შ.).
-    //
-    // ძველი ვერსია მხოლოდ socket-ით აგზავნიდა შეტყობინებას და
-    // საერთოდ არ ინახავდა Notification collection-ში — ამიტომაც
-    // ქრებოდა ყველაფერი refresh-ზე/სხვა device-ზე: GET /recent
-    // უბრალოდ ვერაფერს პოულობდა ბაზაში, რადგან იქ არაფერი
-    // ჩაწერილა.
-    //
-    // ✅ ახლა ჯერ ბაზაში ვინახავთ (გარდა 'message' ტიპისა,
-    // რომელიც განზრახ არ არის Notification schema-ს enum-ში),
-    // და მხოლოდ მერე ვაგზავნით socket-ით — რომ badge/სია ორივე
-    // მუდმივი იყოს.
+      const senderId = normalizeId(message.senderId);
+      const recipientId = normalizeId(message.recipientId);
 
-    socket.on(
-      'send_notification',
-      async payload => {
-        try {
-          const recipientId =
-            normalizeId(
-              payload?.recipientId
-            );
-
-          if (!recipientId) {
-            return;
-          }
-
-          const {
-            recipientId: ignored,
-            ...notification
-          } = payload || {};
-
-          let savedDoc = null;
-
-          // 'message' ტიპი Notification schema-ს enum-ში არ არის —
-          // ის ცალკე, ჩატის სისტემით იმართება და ბაზაში არ ინახება
-          if (
-            notification.type &&
-            notification.type !== 'message'
-          ) {
-            savedDoc =
-              await Notification.create({
-                recipientId,
-
-                type:
-                  notification.type,
-
-                title:
-                  notification.title,
-
-                body:
-                  notification.body,
-
-                requestId:
-                  isValidObjectId(
-                    notification.requestId
-                  )
-                    ? notification.requestId
-                    : null,
-
-                tripId:
-                  isValidObjectId(
-                    notification.tripId
-                  )
-                    ? notification.tripId
-                    : null,
-
-                offerId:
-                  isValidObjectId(
-                    notification.offerId
-                  )
-                    ? notification.offerId
-                    : null,
-
-                parcelId:
-                  isValidObjectId(
-                    notification.parcelId
-                  )
-                    ? notification.parcelId
-                    : null
-              });
-
-            console.log(
-              `💾 Notification saved: ${savedDoc._id} → recipient=${recipientId}`
-            );
-          }
-
-          const payloadToSend =
-            savedDoc
-              ? {
-                  ...notification,
-
-                  _id: String(
-                    savedDoc._id
-                  ),
-
-                  seen: false,
-
-                  createdAt:
-                    savedDoc.createdAt
-                }
-              : notification;
-
-          // ბაზაში უკვე ინახება — ცოცხალ push-ს მხოლოდ მაშინ
-          // ვაგზავნით, თუ მიმღები ამ წამს online არის; offline
-          // მომხმარებელი შემდეგი connect-ისას GET /recent-იდან
-          // მაინც მიიღებს
-          if (
-            isUserOnline(
-              recipientId
-            )
-          ) {
-            io
-              .to(
-                userRoomKey(
-                  recipientId
-                )
-              )
-              .emit(
-                'notification',
-                payloadToSend
-              );
-          }
-        } catch (error) {
-          console.error(
-            '❌ send_notification ERROR:',
-            error
-          );
-        }
+      if (senderId) {
+        io.to(userRoomKey(senderId)).emit('message_read', messageId);
       }
-    );
 
-    // ========================================================
-    // DISCONNECT
-    // ========================================================
+      if (recipientId) {
+        io.to(userRoomKey(recipientId)).emit('message_read', messageId);
+      }
+    } catch (error) {
+      console.error('❌ mark_as_read:', error);
+    }
+  });
 
-    socket.on(
-      'disconnect',
-      reason => {
+  // ========================================================
+  // DELETE MESSAGE
+  // ========================================================
+
+  socket.on('delete_message', async (payload, callback) => {
+    const ack = typeof callback === 'function' ? callback : () => {};
+
+    const messageId = normalizeId(payload?.messageId);
+
+    if (!messageId) {
+      return ack({ success: false, error: 'messageId აუცილებელია' });
+    }
+
+    try {
+      const message = await Message.findById(messageId);
+
+      if (!message) {
+        return ack({ success: false, error: 'შეტყობინება ვერ მოიძებნა' });
+      }
+
+      const senderId = normalizeId(message.senderId);
+
+      // --------------------------------------------------
+      // SECURITY
+      // --------------------------------------------------
+
+      if (senderId !== userId) {
+        return ack({
+          success: false,
+          error: 'შეგიძლიათ მხოლოდ თქვენი შეტყობინებების წაშლა'
+        });
+      }
+
+      const recipientId = normalizeId(message.recipientId);
+      const requestId = String(message.requestId);
+
+      await Message.findByIdAndDelete(messageId);
+
+      const deletedPayload = { messageId, requestId, senderId, recipientId };
+
+      if (senderId) {
+        io.to(userRoomKey(senderId)).emit('message_deleted', deletedPayload);
+      }
+
+      if (recipientId) {
+        io.to(userRoomKey(recipientId)).emit('message_deleted', deletedPayload);
+      }
+
+      ack({ success: true });
+    } catch (error) {
+      console.error('❌ delete_message:', error);
+
+      ack({ success: false, error: 'შეტყობინების წაშლა ვერ მოხერხდა' });
+    }
+  });
+
+  // ========================================================
+  // SEND NOTIFICATION
+  // ========================================================
+  // frontend-ის SocketNotificationService.sendNotification()
+  // მოდის აქ (pickup_offer, trip_pickup_request და ა.შ.).
+  // ჯერ ბაზაში ვინახავთ (გარდა 'message' ტიპისა, რომელიც განზრახ
+  // არ არის Notification schema-ს enum-ში), და მხოლოდ მერე ვაგზავნით
+  // socket-ით — რომ badge/სია ორივე მუდმივი იყოს.
+
+  socket.on('send_notification', async payload => {
+    try {
+      const recipientId = normalizeId(payload?.recipientId);
+
+      if (!recipientId) {
+        return;
+      }
+
+      const { recipientId: ignored, ...notification } = payload || {};
+
+      let savedDoc = null;
+
+      // 'message' ტიპი Notification schema-ს enum-ში არ არის —
+      // ის ცალკე, ჩატის სისტემით იმართება და ბაზაში არ ინახება
+      if (notification.type && notification.type !== 'message') {
+        savedDoc = await Notification.create({
+          recipientId,
+          type: notification.type,
+          title: notification.title,
+          body: notification.body,
+
+          requestId: isValidObjectId(notification.requestId)
+            ? notification.requestId
+            : null,
+
+          tripId: isValidObjectId(notification.tripId)
+            ? notification.tripId
+            : null,
+
+          offerId: isValidObjectId(notification.offerId)
+            ? notification.offerId
+            : null,
+
+          parcelId: isValidObjectId(notification.parcelId)
+            ? notification.parcelId
+            : null
+        });
+
         console.log(
-          `🔴 Socket disconnected: user=${userId}, socket=${socket.id}, reason=${reason}`
+          `💾 Notification saved: ${savedDoc._id} → recipient=${recipientId}`
         );
-
-        const becameOffline =
-          removeOnlineUser(
-            userId,
-            socket.id
-          );
-
-        if (becameOffline) {
-          io.emit(
-            'user_status',
-            {
-              userId,
-              isOnline: false
-            }
-          );
-        }
       }
+
+      const payloadToSend = savedDoc
+        ? {
+            ...notification,
+            _id: String(savedDoc._id),
+            seen: false,
+            createdAt: savedDoc.createdAt
+          }
+        : notification;
+
+      // ბაზაში უკვე ინახება — ცოცხალ push-ს მხოლოდ მაშინ
+      // ვაგზავნით, თუ მიმღები ამ წამს online არის; offline
+      // მომხმარებელი შემდეგი connect-ისას GET /recent-იდან
+      // მაინც მიიღებს
+      if (isUserOnline(recipientId)) {
+        io.to(userRoomKey(recipientId)).emit('notification', payloadToSend);
+      }
+    } catch (error) {
+      console.error('❌ send_notification ERROR:', error);
+    }
+  });
+
+  // ========================================================
+  // DISCONNECT
+  // ========================================================
+
+  socket.on('disconnect', reason => {
+    console.log(
+      `🔴 Socket disconnected: user=${userId}, socket=${socket.id}, reason=${reason}`
     );
-  }
-);
+
+    const becameOffline = removeOnlineUser(userId, socket.id);
+
+    if (becameOffline) {
+      io.emit('user_status', { userId, isOnline: false });
+    }
+  });
+});
 
 // ============================================================
 // START SERVER
 // ============================================================
 
-const PORT =
-  process.env.PORT || 3000;
+const PORT = process.env.PORT || 3000;
 
-const startServer =
-  async () => {
-    try {
-      await connectDB();
+const startServer = async () => {
+  try {
+    await connectDB();
 
-      server.listen(
-        PORT,
-        '0.0.0.0',
-        () => {
-          console.log(
-            `🚀 Server is running on port ${PORT}`
-          );
-        }
-      );
-    } catch (error) {
-      console.error(
-        '❌ Database connection failed:',
-        error.message
-      );
+    startExpireTripsJob(io); // ვადაგასული მგზავრობების შეხსენება/წაშლა
+    startExpireParcelsJob(io); // ⏳ განცხადების ვადის გაფრთხილება/წაშლა
+    startTripRemindersJob(io); // 🔔 მგზავრობამდე 1 საათით ადრე შეხსენება (✅ NEW)
 
-      process.exit(1);
-    }
-  };
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`🚀 Server is running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error('❌ Database connection failed:', error.message);
+
+    process.exit(1);
+  }
+};
 
 startServer();
+
+
+
+

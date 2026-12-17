@@ -1,5 +1,3 @@
-// 📂 backend/models/index.js
-
 const mongoose = require('mongoose');
 
 // ============================================
@@ -49,6 +47,11 @@ const ParcelSchema = new mongoose.Schema({
     required: true,
     index: true
   },
+  // ⏰ გაგზავნის საათი "HH:MM" (თბილისის დრო)
+  shipTime: {
+    type: String,
+    default: '14:00'
+  },
   description: {
     type: String,
     required: true
@@ -63,6 +66,7 @@ const ParcelSchema = new mongoose.Schema({
   // ✅ ნივთის ღირებულება (₾) — არასავალდებულო
   value: {
     type: Number,
+    required: false, // ნივთის ღირებულება გამგზავნისთვის არასავალდებულოა
     min: 1,
     max: 1000000,
     default: undefined
@@ -139,6 +143,16 @@ const ParcelSchema = new mongoose.Schema({
   deliveredAt: {
     type: Date,
     default: null
+  },
+
+  // ⏳ ვადის გასვლის შეტყობინებების დუბლირებისგან დასაცავად
+  expiryWarnedAt: {
+    type: Date,
+    default: null
+  },
+  expiredNoticeAt: {
+    type: Date,
+    default: null
   }
 }, {
   collection: 'parcels',
@@ -173,6 +187,11 @@ const DriverTripSchema = new mongoose.Schema({
     type: Date,
     required: true,
     index: true
+  },
+  // ⏰ გასვლის საათი "HH:MM" (თბილისის დრო) — შეხსენებისთვის   ✅ NEW
+  departureTime: {
+    type: String,
+    default: ''
   },
 
   // Capacity
@@ -243,6 +262,16 @@ const DriverTripSchema = new mongoose.Schema({
     default: null
   },
   completedAt: {
+    type: Date,
+    default: null
+  },
+
+  // 🔔 რომელი გასვლის დროზე გაიგზავნა შეხსენება (დუბლირებისგან დასაცავად)   ✅ NEW
+  reminderSentFor: {
+    type: Date,
+    default: null
+  },
+  expiredNoticeAt: {
     type: Date,
     default: null
   }
@@ -475,6 +504,7 @@ const ReviewSchema = new mongoose.Schema({
 ParcelSchema.index({ senderId: 1, status: 1 });
 ParcelSchema.index({ from: 1, to: 1, shipDate: 1 });
 ParcelSchema.index({ status: 1, createdAt: -1 }); // for public recent requests
+ParcelSchema.index({ status: 1, shipDate: 1 });   // for expireParcels job
 
 DriverTripSchema.index({ driverId: 1, status: 1 });
 DriverTripSchema.index({ from: 1, to: 1, departureDate: 1 });
