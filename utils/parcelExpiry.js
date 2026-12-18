@@ -23,9 +23,15 @@ function getParcelDeadline(shipDate, shipTime) {
   return new Date(`${dayStr}T${normalizeShipTime(shipTime)}:00+04:00`);
 }
 
+// Parcel listings expire at the start of the following day in Tbilisi.
+function getParcelEndOfDayDeadline(shipDate) {
+  const dayStr = new Date(shipDate).toISOString().slice(0, 10);
+  return new Date(new Date(`${dayStr}T00:00:00+04:00`).getTime() + 24 * 60 * 60 * 1000);
+}
+
 function isParcelExpired(shipDate, shipTime, now = new Date()) {
   if (!shipDate) return false;
-  return now.getTime() >= getParcelDeadline(shipDate, shipTime).getTime();
+  return now.getTime() >= getParcelEndOfDayDeadline(shipDate).getTime();
 }
 
 module.exports = {
@@ -35,6 +41,7 @@ module.exports = {
   isValidShipTime,
   normalizeShipTime,
   getParcelDeadline,
+  getParcelEndOfDayDeadline,
   isParcelExpired
 };
 

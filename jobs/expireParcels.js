@@ -2,17 +2,10 @@ const cron = require('node-cron');
 const { Parcel, PickupOffer, TripPickupRequest } = require('../models');
 const Notification = require('../models/Notification');
 const {
-  getParcelDeadline,
-  WARN_BEFORE_MS,
-  GRACE_MS
+  getParcelEndOfDayDeadline,
+  WARN_BEFORE_MS
 } = require('../utils/parcelExpiry');
 
-// წამების სხვაობამ წაშლა არ გადასწიოს
-const DELETE_TOLERANCE_MS = 30 * 1000;
-
-// 🗑️ თუ ვადა ამაზე დიდი ხანია გასული და შეტყობინება არ გაგზავნილა,
-// განცხადება შეღავათის გარეშე იშლება (ძველი განცხადებები)
-const STALE_MS = 24 * 60 * 60 * 1000;
 
 let ioRef = null;
 
@@ -97,63 +90,25 @@ async function deleteParcelAndNotify(parcel, filter) {
 // ერთი განცხადების დამუშავება
 // ============================================
 async function processParcel(parcel, now) {
-  const deadline = getParcelDeadline(parcel.shipDate, parcel.shipTime);
+  const deadline = getParcelEndOfDayDeadline(parcel.shipDate);
   const route = routeLabel(parcel);
 
-  // ---------- ვადა გავიდა ----------
   if (now.getTime() >= deadline.getTime()) {
-    const overdueMs = now.getTime() - deadline.getTime();
-
-    // 🗑️ ძველი განცხადება: ვადა 24 საათზე მეტია გასული და შეღავათი
-    // არასდროს დაწყებულა → ვშლით მაშინვე
-    if (!parcel.expiredNoticeAt && overdueMs >= STALE_MS) {
-      await deleteParcelAndNotify(parcel, { expiredNoticeAt: null });
-      return;
-    }
-
-    // 1) პირველად: "ვადა გავიდა" + შეღავათის დაწყება
-    if (!parcel.expiredNoticeAt) {
-      // ატომური "დაკავება" — ორი გაშვება ერთსა და იმავე შეტყობინებას ვერ გააგზავნის
-      const r = await Parcel.updateOne(
-        { _id: parcel._id, status: 'pending', expiredNoticeAt: null },
-        { $set: { expiredNoticeAt: now, expiryWarnedAt: parcel.expiryWarnedAt || now } }
-      );
-
-      if (r.modifiedCount === 1) {
-        await notify(parcel.senderId, {
-          type: 'parcel_expired',
-          title: '⚠️ განცხადებას ვადა გაუვიდა',
-          body: `თქვენი განცხადების (${route}) ვადა გავიდა. შეცვალეთ გაგზავნის თარიღი 15 წუთის განმავლობაში, თორემ განცხადება წაიშლება.`,
-          parcelId: parcel._id
-        });
-      }
-      return;
-    }
-
-    // 2) შეღავათი დასრულდა → ვშლით
-    const sinceNotice = now.getTime() - new Date(parcel.expiredNoticeAt).getTime();
-    if (sinceNotice >= GRACE_MS - DELETE_TOLERANCE_MS) {
-      // თუ მომხმარებელმა ამასობაში თარიღი/საათი შეცვალა (ველები განულდა),
-      // expiredNoticeAt აღარ დაემთხვევა და წაშლა არ მოხდება
-      await deleteParcelAndNotify(parcel, { expiredNoticeAt: parcel.expiredNoticeAt });
-    }
+    await deleteParcelAndNotify(parcel, {});
     return;
   }
 
-  // ---------- ვადამდე ≤ 1 საათია ----------
   if (!parcel.expiryWarnedAt && now.getTime() >= deadline.getTime() - WARN_BEFORE_MS) {
     const r = await Parcel.updateOne(
-      { _id: parcel._id, status: 'pending', expiryWarnedAt: null, expiredNoticeAt: null },
+      { _id: parcel._id, status: 'pending', expiryWarnedAt: null },
       { $set: { expiryWarnedAt: now } }
     );
 
     if (r.modifiedCount === 1) {
-      const left = humanLeft(deadline.getTime() - now.getTime());
-
       await notify(parcel.senderId, {
         type: 'parcel_expiring',
         title: '⏳ განცხადებას ვადა ეწურება',
-        body: `თქვენს განცხადებას ვადა ეწურება. განაახლეთ ვადა, წინააღმდეგ შემთხვევაში განცხადების თავიდან განთავსება მოგიწევთ.`,
+        body: `თქვენს განცხადებას (${route}) ვადა დღის ბოლოს ეწურება. განაახლეთ გაგზავნის თარიღი, თუ განცხადების დატოვება გსურთ.`,
         parcelId: parcel._id
       });
     }
