@@ -1,6 +1,7 @@
 const { Parcel, DriverTrip, PickupOffer, TripPickupRequest } = require('../models');
 const Notification = require('../models/Notification');
-const User = require('../models/User'); // ✅ NEW — ⚠️ შეამოწმე path, თუ სხვაგვარადაა
+const User = require('../models/User');
+const { sendPickupSms } = require('../services/pickupSms.service'); // ✅ NEW — ⚠️ შეამოწმე path, თუ სხვაგვარადაა
 const { uploadManyToCloudinary } = require('../utils/uploadToCloudinary');
 const { getPricingConfig, resolveParcelPrice, calcParcelRecommendation } = require('../utils/pricing');
 const {
@@ -69,6 +70,10 @@ async function notifyUser(req, userId, payload) {
           createdAt: savedDoc.createdAt
         }
       : payload;
+
+    if (savedDoc && (payload.type === 'pickup_offer' || payload.type === 'trip_pickup_request')) {
+      void sendPickupSms(userId, payload);
+    }
 
     const io = req.app.get('io');
     if (io) {
