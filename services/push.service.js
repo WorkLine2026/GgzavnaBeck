@@ -59,7 +59,7 @@ async function sendDevices(filter, message) {
   const notified = new Set();
   let batch = [];
   for await (const device of cursor) {
-    const user = String(device.userId);
+    const user = device.userId ? String(device.userId) : 'guest:' + device.key;
     if (notified.has(user)) continue;
     notified.add(user);
     batch.push(deliver(device, message));
@@ -74,7 +74,10 @@ function queuePush(task) {
 function broadcast(role, actorId, message) {
   queuePush(async () => {
     const users = await User.find({ role, isBanned: { $ne: true }, _id: { $ne: actorId } }).select('_id').lean();
-    if (users.length) await sendDevices({ userId: { $in: users.map(u => u._id) } }, message);
+    await sendDevices({ $or: [
+      { userId: { $in: users.map(u => u._id) } },
+      { guest: true }
+    ] }, message);
   });
 }
 function sendToUser(userId, message) {

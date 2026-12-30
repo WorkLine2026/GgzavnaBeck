@@ -47,5 +47,16 @@ test('registration validates and scopes deletion to the user', async () => {
     assert.equal(id, deviceKey(subscription.endpoint));
     assert.equal((await fetch(base + '/devices/' + id, { method: 'DELETE' })).status, 200);
     assert.deepEqual(deleted[0], { key: id, userId: 'user1' });
+    const secret = randomBytes(32).toString('hex');
+    const guest = await fetch(base + '/guest-devices', { method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ subscription, secret }) });
+    assert.equal(guest.status, 200);
+    assert.equal(saved[0].guest, true);
+    assert.equal(saved[0].guestSecretHash, deviceKey(secret));
+    assert.equal(saved[1].$set.kind, 'web');
+    assert.equal((await fetch(base + '/guest-devices/' + id, { method: 'DELETE' })).status, 400);
+    assert.equal((await fetch(base + '/guest-devices/' + id, { method: 'DELETE',
+      headers: { authorization: 'Bearer ' + secret } })).status, 200);
+    assert.deepEqual(deleted[0], { key: id, guest: true, guestSecretHash: deviceKey(secret) });
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
