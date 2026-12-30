@@ -103,12 +103,24 @@ app.use('/api/chat', chatRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/support', supportRoutes);
 app.use('/api/notifications', notificationRoutes);
+app.use('/api/push', require('./routes/push.routes'));
 
 // ⚠️ ლიმიტერი userRoutes-მდე უნდა იყოს, რომ public-profile-ზე იმუშაოს
 app.use('/api/users/:userId/public-profile', publicProfileLimiter);
 app.use('/api/users', userRoutes); // ⭐ რეიტინგი
 
 // ============================================================
+// Android-ის მინიმალური მხარდაჭერილი versionCode. Render-ზე მართვა ENV-ით ხდება.
+app.get('/api/app-version/android', (req, res) => {
+  const raw = process.env.ANDROID_MIN_VERSION_CODE || '1';
+  const minVersionCode = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(minVersionCode) || minVersionCode < 1 || minVersionCode > 2100000000) {
+    return res.status(503).json({ success: false, message: 'Invalid Android version policy' });
+  }
+  res.set('Cache-Control', 'no-store');
+  return res.json({ minVersionCode });
+});
+
 // HEALTH
 // ============================================================
 

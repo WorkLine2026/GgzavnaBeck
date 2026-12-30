@@ -1,6 +1,7 @@
 const { Parcel, DriverTrip, PickupOffer, TripPickupRequest } = require('../models');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
+const { broadcast, sendToUser } = require('../services/push.service');
 const { sendPickupSms } = require('../services/pickupSms.service'); // ✅ NEW — ⚠️ შეამოწმე path, თუ სხვაგვარადაა
 const { uploadManyToCloudinary } = require('../utils/uploadToCloudinary');
 const { getPricingConfig, resolveParcelPrice, calcParcelRecommendation } = require('../utils/pricing');
@@ -75,6 +76,13 @@ async function notifyUser(req, userId, payload) {
       void sendPickupSms(userId, payload);
     }
 
+    if (savedDoc && payload.type === 'pickup_offer' && payload.parcelId) {
+      sendToUser(userId, { title: 'გგზავნა', body: 'გაქვთ ნივთის წაღების შეთავაზება.',
+        path: '/request/' + String(payload.parcelId) });
+    } else if (savedDoc && payload.type === 'trip_pickup_request' && payload.tripId) {
+      sendToUser(userId, { title: 'გგზავნა', body: 'გაქვთ ნივთის გატანის მოთხოვნა.',
+        path: '/trip/' + String(payload.tripId) });
+    }
     const io = req.app.get('io');
     if (io) {
       io.to(`user:${userId}`).emit('notification', finalPayload);
@@ -374,6 +382,9 @@ exports.createParcelRequest = async (req, res) => {
     });
 
     await parcel.save();
+    broadcast('driver', req.userId, { title: 'გგზავნა',
+      body: 'ახალი ნივთია გასაგზავნი: ' + parcel.from + ' → ' + parcel.to + '.',
+      path: '/request/' + String(parcel._id) });
 
     // ⏳ მყისიერი შემოწმება: თუ ვადამდე ≤ 2 საათია ან ვადა უკვე გასულია,
     // შეტყობინება მაშინვე მიდის (5 წუთს/1 წუთს აღარ ელოდება)
@@ -1035,6 +1046,11 @@ exports.createTrip = async (req, res) => {
     });
 
     await trip.save();
+    if (OPEN_TRIP_STATUSES.includes(trip.status)) {
+      broadcast('sender', req.userId, { title: 'გგზავნა',
+        body: 'ახალი მგზავრობა: ' + trip.from + ' → ' + trip.to + '.',
+        path: '/trip/' + String(trip._id) });
+    }
 
     // 🔔 ✅ NEW: თუ გასვლამდე ≤ 1 საათია, შეხსენება მაშინვე მოვა
     checkTripNow(trip._id);
