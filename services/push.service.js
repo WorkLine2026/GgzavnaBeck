@@ -29,14 +29,14 @@ function getFirebase() {
 async function deliver(device, message) {
   try {
     if (device.kind === 'web') {
-      if (!webConfigured()) return;
+      if (!webConfigured()) return 'unconfigured';
       await webpush.sendNotification(device.subscription, JSON.stringify(message), {
         vapidDetails: { subject: process.env.VAPID_SUBJECT, publicKey: process.env.VAPID_PUBLIC_KEY,
           privateKey: process.env.VAPID_PRIVATE_KEY }, TTL: 3600
       });
     } else {
       const messaging = getFirebase();
-      if (!messaging) return;
+      if (!messaging) return 'unconfigured';
       await messaging.send({
         token: device.subscription.token,
         notification: { title: message.title, body: message.body },
@@ -45,27 +45,32 @@ async function deliver(device, message) {
         apns: { payload: { aps: { sound: 'default' } } }
       });
     }
+    return 'accepted';
   } catch (error) {
     if ([404, 410].includes(error.statusCode) ||
       ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'].includes(error.code)) {
       await Device.deleteOne({ _id: device._id }).catch(() => {});
+      return 'expired';
     } else {
       console.warn('Push delivery failed', { kind: device.kind, code: error.code || error.statusCode || 'PUSH_ERROR' });
+      return 'failed';
     }
   }
 }
 async function sendDevices(filter, message) {
-  const cursor = Device.find(filter).sort({ kind: 1, updatedAt: -1 }).lean().cursor();
-  const notified = new Set();
+  const cursor = Device.find(filter).lean().cursor();
+  const results = { accepted: 0, expired: 0, failed: 0, unconfigured: 0 };
   let batch = [];
-  for await (const device of cursor) {
-    const user = device.userId ? String(device.userId) : 'guest:' + device.key;
-    if (notified.has(user)) continue;
-    notified.add(user);
-    batch.push(deliver(device, message));
-    if (batch.length >= 20) { await Promise.all(batch); batch = []; }
+  async function flush() {
+    for (const result of await Promise.all(batch)) results[result]++;
+    batch = [];
   }
-  await Promise.all(batch);
+  for await (const device of cursor) {
+    batch.push(deliver(device, message));
+    if (batch.length >= 20) await flush();
+  }
+  await flush();
+  console.info('Push delivery results', results);
 }
 function queuePush(task) {
   void Promise.resolve().then(task).catch(error =>
